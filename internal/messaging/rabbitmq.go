@@ -1,0 +1,112 @@
+package messaging
+
+import (
+	"fmt"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+)
+
+type RabbitMQ struct {
+	conn *amqp.Connection
+}
+
+func NewRabbitMQ(url string) (*RabbitMQ, error) {
+	conn, err := amqp.Dial(url)
+	if err != nil {
+		return nil, fmt.Errorf("connect to RabbitMQ: %w", err)
+	}
+
+	return &RabbitMQ{
+		conn: conn,
+	}, nil
+}
+
+func (r *RabbitMQ) Close() error {
+	return r.conn.Close()
+}
+
+func (r *RabbitMQ) Channel() (*amqp.Channel, error) {
+	ch, err := r.conn.Channel()
+	if err != nil {
+		return nil, fmt.Errorf("open RabbitMQ channel: %w", err)
+	}
+
+	return ch, nil
+}
+
+func (r *RabbitMQ) DeclareExchange(
+	ch *amqp.Channel,
+	name string,
+) error {
+	return ch.ExchangeDeclare(
+		name,
+		"topic",
+		true,
+		false,
+		false,
+		false,
+		nil,
+	)
+}
+
+func (r *RabbitMQ) Publish(
+	ch *amqp.Channel,
+	exchange string,
+	routingKey string,
+	body []byte,
+) error {
+	return ch.Publish(
+		exchange,
+		routingKey,
+		false,
+		false,
+		amqp.Publishing{
+			ContentType: "application/json",
+			Body:        body,
+		},
+	)
+}
+
+func (r *RabbitMQ) DeclareQueue(
+	ch *amqp.Channel,
+	name string,
+) (amqp.Queue, error) {
+	return ch.QueueDeclare(
+		name,
+		true,  // durable
+		false, // auto-delete
+		false, // exclusive
+		false, // no-wait
+		nil,
+	)
+}
+
+func (r *RabbitMQ) BindQueue(
+	ch *amqp.Channel,
+	queue string,
+	exchange string,
+	routingKey string,
+) error {
+	return ch.QueueBind(
+		queue,
+		routingKey,
+		exchange,
+		false,
+		nil,
+	)
+}
+
+func (r *RabbitMQ) Consume(
+	ch *amqp.Channel,
+	queue string,
+) (<-chan amqp.Delivery, error) {
+	return ch.Consume(
+		queue,
+		"",
+		false, // auto-ack
+		false, // exclusive
+		false, // no-local
+		false, // no-wait
+		nil,
+	)
+}
