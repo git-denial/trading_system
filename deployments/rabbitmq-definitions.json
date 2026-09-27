@@ -1,0 +1,24 @@
+{
+  "rabbit_version": "3.13.0",
+  "vhosts": [
+    { "name": "/" }
+  ],
+  "exchanges": [
+    { "name": "market",  "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
+    { "name": "signals", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
+    { "name": "orders",  "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
+    { "name": "fills",   "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} }
+  ],
+  "queues": [
+    { "name": "strategy.market-data", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} },
+    { "name": "risk.signals",          "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} },
+    { "name": "execution.orders",      "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} },
+    { "name": "position.fills",        "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} }
+  ],
+  "bindings": [
+    { "source": "market",  "vhost": "/", "destination": "strategy.market-data", "destination_type": "queue", "routing_key": "tick.*", "arguments": {} },
+    { "source": "signals", "vhost": "/", "destination": "risk.signals",          "destination_type": "queue", "routing_key": "signal.*", "arguments": {} },
+    { "source": "orders",  "vhost": "/", "destination": "execution.orders",      "destination_type": "queue", "routing_key": "order.*", "arguments": {} },
+    { "source": "fills",   "vhost": "/", "destination": "position.fills",        "destination_type": "queue", "routing_key": "order.filled", "arguments": {} }
+  ]
+}
