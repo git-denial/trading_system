@@ -24,9 +24,6 @@ func main() {
 	}
 	defer ch.Close()
 
-	if err := rabbit.DeclareExchange(ch, "market"); err != nil {
-		log.Fatal(err)
-	}
 
 	tick := events.MarketTick{
 		Symbol: "BTCUSDT",
@@ -52,22 +49,6 @@ func main() {
 
 	log.Printf("Published: %s\n", body)
 
-queue, err := rabbit.DeclareQueue(
-	ch,
-	"strategy.market-data",
-)
-if err != nil {
-	log.Fatal(err)
-}
-
-if err := rabbit.BindQueue(
-	ch,
-	queue.Name,
-	"market",
-	"tick.*",
-); err != nil {
-	log.Fatal(err)
-}
 
 }
 

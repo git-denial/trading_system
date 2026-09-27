@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"log"
+	"time"
+	"github.com/google/uuid"
 
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
@@ -23,30 +25,10 @@ func main() {
 	}
 	defer ch.Close()
 
-	if err := rabbit.DeclareExchange(ch, "orders"); err != nil {
-		log.Fatal(err)
-	}
-
-	queue, err := rabbit.DeclareQueue(
-		ch,
-		"execution.orders",
-	)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	if err := rabbit.BindQueue(
-		ch,
-		queue.Name,
-		"orders",
-		"order.*",
-	); err != nil {
-		log.Fatal(err)
-	}
 
 	messages, err := rabbit.Consume(
 		ch,
-		queue.Name,
+		"execution.orders",
 	)
 	if err != nil {
 		log.Fatal(err)

@@ -7,6 +7,8 @@ import (
 
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
+
+	"github.com/google/uuid"
 )
 
 func main() {
@@ -24,9 +26,6 @@ func main() {
 	}
 	defer ch.Close()
 	
-	if err := rabbit.DeclareExchange(ch, "signals"); err != nil {
-		log.Fatal(err)
-	}
 
 	messages, err := rabbit.Consume(
 		ch,
@@ -64,6 +63,7 @@ func main() {
 				// Temporary strategy:
 		// generate a BUY signal for every tick.
 		signal := events.TradingSignal{
+			ID:       uuid.NewString(),
 			Symbol:   tick.Symbol,
 			Side:     "BUY",
 			Quantity: 0.01,
