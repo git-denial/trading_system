@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"time"
+
 	"github.com/google/uuid"
 
 	"trading-system/internal/messaging"
@@ -25,7 +26,6 @@ func main() {
 	}
 	defer ch.Close()
 
-
 	messages, err := rabbit.Consume(
 		ch,
 		"execution.orders",
@@ -42,11 +42,9 @@ func main() {
 
 		if err := json.Unmarshal(message.Body, &order); err != nil {
 			log.Printf("Failed to decode order: %v", err)
-
 			if err := message.Nack(false, false); err != nil {
 				log.Printf("Failed to nack message: %v", err)
 			}
-
 			continue
 		}
 
@@ -58,11 +56,6 @@ func main() {
 			order.Price,
 		)
 
-		// For now, we DO NOT send anything
-		// to a real exchange.
-		//
-		// This is our paper-execution boundary.
-
 		log.Printf(
 			"PAPER EXECUTION: %s %s %.4f @ %.2f",
 			order.Side,
@@ -70,7 +63,7 @@ func main() {
 			order.Quantity,
 			order.Price,
 		)
-		
+
 		executionID := uuid.NewString()
 
 		submitted := events.OrderSubmitted{
@@ -79,6 +72,7 @@ func main() {
 			Symbol:      order.Symbol,
 			Time:        time.Now().UnixMilli(),
 		}
+		log.Printf("Order submitted: orderID=%s execID=%s", submitted.OrderID, submitted.ExecutionID)
 
 		filled := events.OrderFilled{
 			OrderID:     order.ID,
@@ -89,6 +83,31 @@ func main() {
 			Price:       order.Price,
 			Time:        time.Now().UnixMilli(),
 		}
+
+		fillBody, err := json.Marshal(filled)
+		if err != nil {
+			log.Printf("Failed to encode fill event: %v", err)
+			if err := message.Nack(false, false); err != nil {
+				log.Printf("Failed to nack message: %v", err)
+			}
+			continue
+		}
+
+		// Publish fill to RabbitMQ
+		if err := rabbit.Publish(
+			ch,
+			"fills",
+			"order.filled",
+			fillBody,
+		); err != nil {
+			log.Printf("Failed to publish fill: %v", err)
+			if err := message.Nack(false, true); err != nil {
+				log.Printf("Failed to nack message: %v", err)
+			}
+			continue
+		}
+
+		log.Printf("Fill published: %s", fillBody)
 
 		if err := message.Ack(false); err != nil {
 			log.Printf("Failed to ack order: %v", err)
