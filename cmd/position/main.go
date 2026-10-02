@@ -14,7 +14,7 @@ type Position struct {
 }
 
 func main() {
-	rabbit, err := messaging.NewRabbitMQ("amqp://guest:guest@localhost:5672/")
+	rabbit, err := messaging.NewRabbitMQ()
 	if err != nil {
 		log.Fatal(err)
 	}

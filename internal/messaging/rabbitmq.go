@@ -2,7 +2,7 @@ package messaging
 
 import (
 	"fmt"
-
+	"trading-system/constants"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
@@ -10,7 +10,8 @@ type RabbitMQ struct {
 	conn *amqp.Connection
 }
 
-func NewRabbitMQ(url string) (*RabbitMQ, error) {
+func NewRabbitMQ() (*RabbitMQ, error) {
+	url := constants.RabbitMQURL
 	conn, err := amqp.Dial(url)
 	if err != nil {
 		return nil, fmt.Errorf("connect to RabbitMQ: %w", err)

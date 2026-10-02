@@ -2,12 +2,11 @@ package main
 
 import (
 	"log"
-
-	amqp "github.com/rabbitmq/amqp091-go"
+	"trading-system/internal/messaging"
 )
 
 func main() {
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5672/")
+	conn, err := messaging.NewRabbitMQ()
 	if err != nil {
 		log.Fatalf("Failed to connect: %v", err)
 	}
