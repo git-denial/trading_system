@@ -68,6 +68,27 @@ func (r *RabbitMQ) Publish(
 	)
 }
 
+// PublishPersistent writes the message to disk so it survives broker restarts.
+// Ideal for: Orders, Fills, Account balance updates.
+func (r *RabbitMQ) PublishPersistent(
+	ch *amqp.Channel,
+	exchange string,
+	routingKey string,
+	body []byte,
+) error {
+	return ch.Publish(
+		exchange,
+		routingKey,
+		false,
+		false,
+		amqp.Publishing{
+			DeliveryMode: amqp.Persistent, // Mode 2: Durable to disk
+			ContentType:  "application/json",
+			Body:         body,
+		},
+	)
+}
+
 func (r *RabbitMQ) DeclareQueue(
 	ch *amqp.Channel,
 	name string,

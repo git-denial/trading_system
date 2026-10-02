@@ -89,7 +89,7 @@ func main() {
 		}
 
 		// Publish fill to RabbitMQ
-		if err := rabbit.Publish(
+		if err := rabbit.PublishPersistent(
 			ch,
 			"fills",
 			"order.filled",

@@ -95,7 +95,7 @@ func main() {
 		}
 
 		// 4. Publish Order
-		if err := rabbit.Publish(
+		if err := rabbit.PublishPersistent(
 			ch,
 			"orders",
 			"order."+order.Symbol,
