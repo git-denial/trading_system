@@ -26,7 +26,7 @@ func main() {
 	}
 	defer ch.Close()
 
-	messages, err := rabbit.Consume(ch, "position.fills")
+	messages, err := rabbit.ConsumeWithQoS(ch, "position.fills",10)
 	if err != nil {
 		log.Fatal(err)
 	}

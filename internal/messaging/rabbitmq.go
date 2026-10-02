@@ -111,3 +111,29 @@ func (r *RabbitMQ) Consume(
 		nil,
 	)
 }
+
+func (r *RabbitMQ) ConsumeWithQoS(
+	ch *amqp.Channel,
+	queue string,
+	prefetchCount int,
+) (<-chan amqp.Delivery, error) {
+	// Set prefetch limit
+	err := ch.Qos(
+		prefetchCount, // how many unacked messages to receive at once
+		0,             // prefetch size (0 = unlimited bytes)
+		false,         // applies to this channel only
+	)
+	if err != nil {
+		return nil, fmt.Errorf("set QoS on channel: %w", err)
+	}
+
+	return ch.Consume(
+		queue,
+		"",
+		false, // manual ACK
+		false, // exclusive
+		false, // no-local
+		false, // no-wait
+		nil,
+	)
+}
