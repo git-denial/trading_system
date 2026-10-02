@@ -17,7 +17,7 @@ func main() {
 	}
 	defer rabbit.Close()
 
-	ch, err := rabbit.Channel()
+	ch, err := rabbit.ChannelWithConfirm()
 	if err != nil {
 		log.Fatal(err)
 	}

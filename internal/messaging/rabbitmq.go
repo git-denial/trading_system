@@ -68,25 +68,55 @@ func (r *RabbitMQ) Publish(
 	)
 }
 
-// PublishPersistent writes the message to disk so it survives broker restarts.
-// Ideal for: Orders, Fills, Account balance updates.
+// ChannelWithConfirm creates a channel and turns on Publisher Confirms
+func (r *RabbitMQ) ChannelWithConfirm() (*amqp.Channel, error) {
+	ch, err := r.conn.Channel()
+	if err != nil {
+		return nil, fmt.Errorf("open channel: %w", err)
+	}
+
+	// Put channel into confirm mode
+	if err := ch.Confirm(false); err != nil {
+		ch.Close()
+		return nil, fmt.Errorf("enable publisher confirms: %w", err)
+	}
+
+	return ch, nil
+}
+
+// PublishPersistent writes to disk AND waits for broker ACK
 func (r *RabbitMQ) PublishPersistent(
 	ch *amqp.Channel,
 	exchange string,
 	routingKey string,
 	body []byte,
 ) error {
-	return ch.Publish(
+	// Publish with confirmation
+	deferredConfirm, err := ch.PublishWithDeferredConfirm(
 		exchange,
 		routingKey,
 		false,
 		false,
 		amqp.Publishing{
-			DeliveryMode: amqp.Persistent, // Mode 2: Durable to disk
+			DeliveryMode: amqp.Persistent,
 			ContentType:  "application/json",
 			Body:         body,
 		},
 	)
+	if err != nil {
+		return fmt.Errorf("failed to publish: %w", err)
+	}
+
+	// Wait for RabbitMQ to acknowledge the message
+	confirmed, err := deferredConfirm.WaitContext(ch.Context())
+	if err != nil {
+		return fmt.Errorf("waiting for confirm: %w", err)
+	}
+	if !confirmed {
+		return fmt.Errorf("message was nacked by broker")
+	}
+
+	return nil
 }
 
 func (r *RabbitMQ) DeclareQueue(
