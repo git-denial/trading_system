@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"log"
 	"math/rand"
 	"time"
@@ -40,9 +39,9 @@ func main() {
 			Time:   time.Now().UnixMilli(),
 		}
 
-		body, err := json.Marshal(tick)
+		body, err := events.Wrap(events.EventTypeMarketTick, "", tick)
 		if err != nil {
-			log.Printf("Failed to marshal tick: %v", err)
+			log.Printf("Failed to wrap tick: %v", err)
 			continue
 		}
 

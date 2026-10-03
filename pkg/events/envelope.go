@@ -3,9 +3,20 @@ package events
 import (
 	"encoding/json"
 	"time"
+	"fmt"
 
 	"github.com/google/uuid"
 )
+
+const (
+	EventTypeMarketTick      = "market.tick"
+	EventTypeOrderIntent     = "order.intent"
+	EventTypeOrderCreated    = "order.created"
+	EventTypeOrderSubmitted  = "order.submitted"
+	EventTypeOrderFilled     = "order.filled"
+	EventTypePositionUpdated = "position.updated"
+)
+
 
 type Envelope struct {
 	EventID   string          `json:"event_id"`
@@ -33,6 +44,16 @@ func Wrap(eventType, traceID string, payload any) ([]byte, error) {
 	}
 	return json.Marshal(env)
 }
+
+// Unwrap parses incoming message bytes into an Envelope
+func Unwrap(body []byte) (*Envelope, error) {
+	var env Envelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil, fmt.Errorf("unmarshal envelope: %w", err)
+	}
+	return &env, nil
+}
+
 
 // Unpack decodes the raw payload inside an envelope into target
 func (e *Envelope) Unpack(target any) error {

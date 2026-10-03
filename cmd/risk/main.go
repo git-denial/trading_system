@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"log"
 	"time"
 
@@ -47,26 +46,25 @@ func main() {
 	log.Println("Waiting for order intents...")
 
 	for message := range messages {
+
+		env, err := events.Unwrap(message.Body)
+		if err != nil {
+			log.Printf("Failed to unwrap envelope: %v", err)
+			_ = message.Nack(false, false)
+			continue
+		}
 		// -------------------------------------------------------------
 		// 1. Decode incoming OrderIntent
 		// -------------------------------------------------------------
 		var intent events.OrderIntent
-		if err := json.Unmarshal(message.Body, &intent); err != nil {
+		if err := env.Unpack(&intent); err != nil {
 			log.Printf("Failed to decode order intent: %v", err)
-			// Malformed JSON cannot be retried; drop it
 			_ = message.Nack(false, false)
 			continue
 		}
 
-		log.Printf(
-			"Evaluating Intent [%s]: %s %s %.4f @ %.2f (SignalID: %s)",
-			intent.ID,
-			intent.Side,
-			intent.Symbol,
-			intent.Quantity,
-			intent.Price,
-			intent.SignalID,
-		)
+		log.Printf("[Trace: %s] Evaluating Intent [%s]: %s %s %.4f @ %.2f",env.TraceID, intent.ID, intent.Side, intent.Symbol, intent.Quantity, intent.Price)
+
 
 		// -------------------------------------------------------------
 		// 2. Pre-Trade Risk Checks
@@ -75,7 +73,7 @@ func main() {
 
 		// Check A: Basic sanity checks
 		if intent.Quantity <= 0 || intent.Price <= 0 {
-			log.Printf("Risk REJECTED [%s]: invalid quantity or price", intent.ID)
+			log.Printf("[Trace: %s] Risk REJECTED intent [%s]", env.TraceID, intent.ID)
 			_ = message.Ack(false)
 			continue
 		}
@@ -119,9 +117,9 @@ func main() {
 			Time:     time.Now().UnixMilli(),
 		}
 
-		body, err := json.Marshal(order)
+		body, err := events.Wrap(events.EventTypeOrderCreated, env.TraceID, order)
 		if err != nil {
-			log.Printf("Failed to encode OrderCreated event: %v", err)
+			log.Printf("Failed to wrap OrderCreated event: %v", err)
 			_ = message.Nack(false, false)
 			continue
 		}
@@ -155,8 +153,9 @@ func main() {
 		// -------------------------------------------------------------
 		// 5. Acknowledge incoming intent ONLY after outgoing order is confirmed
 		// -------------------------------------------------------------
-		if err := message.Ack(false); err != nil {
-			log.Printf("Failed to ack intent message: %v", err)
-		}
+
+		log.Printf("[Trace: %s] Risk APPROVED: Order created [%s]", env.TraceID, order.OrderID)
+		_ = message.Ack(false)
+
 	}
 }

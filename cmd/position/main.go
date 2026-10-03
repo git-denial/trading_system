@@ -1,13 +1,12 @@
 package main
 
 import (
-	"encoding/json"
 	"log"
 	"time"
 
+	"trading-system/constants"
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
-	"trading-system/constants"
 )
 
 type Position struct {
@@ -22,30 +21,40 @@ func main() {
 	}
 	defer rabbit.Close()
 
+	// FIX: Use ChannelWithConfirm so PublishPersistent works without errors
 	ch, err := rabbit.ChannelWithConfirm()
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer ch.Close()
 
-	messages, err := rabbit.ConsumeWithQoS(ch, "position.fills",10)
+	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueuePositionFills, 10)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	log.Println("Position tracker started")
-	log.Println("Waiting for order fills...")
+	log.Println("Position tracker started. Waiting for order fills...")
 
 	positions := make(map[string]*Position)
 
 	for message := range messages {
-		var fill events.OrderFilled
-		if err := json.Unmarshal(message.Body, &fill); err != nil {
-			log.Printf("Failed to decode fill: %v", err)
+		// 1. Unwrap envelope
+		env, err := events.Unwrap(message.Body)
+		if err != nil {
+			log.Printf("Failed to unwrap envelope: %v", err)
 			_ = message.Nack(false, false)
 			continue
 		}
 
+		// 2. Unpack OrderFilled
+		var fill events.OrderFilled
+		if err := env.Unpack(&fill); err != nil {
+			log.Printf("Failed to unpack OrderFilled: %v", err)
+			_ = message.Nack(false, false)
+			continue
+		}
+
+		// 3. Update inventory
 		pos, exists := positions[fill.Symbol]
 		if !exists {
 			pos = &Position{}
@@ -65,34 +74,34 @@ func main() {
 			}
 		}
 
-		// Publish the new balance/inventory
+		// 4. Wrap and publish position update with TraceID
 		update := events.PositionUpdated{
-		    Symbol:   fill.Symbol,
-		    Quantity: pos.Quantity,
-		    Average:  pos.Average,
-		    Time:     time.Now().UnixMilli(),
+			Symbol:   fill.Symbol,
+			Quantity: pos.Quantity,
+			Average:  pos.Average,
+			Time:     time.Now().UnixMilli(),
 		}
 
-		updateBody, _ := json.Marshal(update)
-		_ = rabbit.PublishPersistent(
-		    ch, 
-		    constants.ExchangePositions, 
-		    constants.RoutingKeyPositionUpdate+fill.Symbol, 
-		    updateBody,
-		)
-
-		log.Printf(
-			"Position updated: [%s] Quantity=%.4f AvgPrice=%.2f (Fill: %s %.4f @ %.2f)",
-			fill.Symbol,
-			pos.Quantity,
-			pos.Average,
-			fill.Side,
-			fill.Quantity,
-			fill.Price,
-		)
-
-		if err := message.Ack(false); err != nil {
-			log.Printf("Failed to ack fill message: %v", err)
+		updateBody, err := events.Wrap(events.EventTypePositionUpdated, env.TraceID, update)
+		if err != nil {
+			log.Printf("Failed to wrap position update: %v", err)
+			_ = message.Nack(false, false)
+			continue
 		}
+
+		if err := rabbit.PublishPersistent(
+			ch,
+			constants.ExchangePositions,
+			constants.RoutingKeyPositionUpdate+fill.Symbol,
+			updateBody,
+		); err != nil {
+			log.Printf("Failed to publish position update: %v", err)
+			_ = message.Nack(false, true)
+			continue
+		}
+
+		log.Printf("[Trace: %s] Position updated: [%s] Quantity=%.4f AvgPrice=%.2f",env.TraceID, fill.Symbol, pos.Quantity, pos.Average)
+
+		_ = message.Ack(false)
 	}
 }

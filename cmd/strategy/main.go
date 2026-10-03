@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"log"
 	"time"
 
@@ -35,25 +34,26 @@ func main() {
 	log.Println("Waiting for market data...")
 
 	for message := range messages {
-		var tick events.MarketTick
 
-		if err := json.Unmarshal(message.Body, &tick); err != nil {
-			log.Printf("Failed to decode message: %v", err)
-
-			// Reject malformed messages.
-			if err := message.Nack(false, false); err != nil {
-				log.Printf("Failed to nack message: %v", err)
-			}
-
+		env, err := events.Unwrap(message.Body)
+		if err != nil {
+			log.Printf("Failed to unwrap envelope: %v", err)
+			_ = message.Nack(false, false)
 			continue
 		}
 
-		log.Printf(
-			"Received %s: price=%.2f volume=%.4f",
-			tick.Symbol,
-			tick.Price,
-			tick.Volume,
-		)
+		var tick events.MarketTick
+
+		if err := env.Unpack(&tick); err != nil {
+			log.Printf("Failed to unpack MarketTick: %v", err)
+			
+			_ = message.Nack(false, false)
+			continue
+		}
+
+		log.Printf("[Trace: %s] Received %s: price=%.2f volume=%.4f",env.TraceID, tick.Symbol, tick.Price, tick.Volume)
+
+
 
 		
 				// Temporary strategy:
@@ -68,15 +68,14 @@ func main() {
 			Time:     time.Now().UnixMilli(),
 		}
 
-		body, err := json.Marshal(intent)
+		body, err := events.Wrap(events.EventTypeOrderIntent, env.TraceID, intent)
+
 		if err != nil {
-			log.Printf("Failed to encode order intent: %v", err)
+			log.Printf("Failed to wrp order intent: %v", err)
 
-			if err := message.Nack(false, false); err != nil {
-				log.Printf("Failed to nack message: %v", err)
-			}
-
+			_ = message.Nack(false, false)
 			continue
+
 		}
 
 		if err := rabbit.Publish(
@@ -85,7 +84,7 @@ func main() {
 			constants.RoutingKeyOrderIntent+intent.Symbol, 
 			body,
 		); err != nil {
-			log.Printf("Failed to publish signal: %v", err)
+			log.Printf("Failed to publish intent: %v", err)
 
 			// Requeue because publishing failed.
 			if err := message.Nack(false, true); err != nil {
@@ -95,16 +94,9 @@ func main() {
 			continue
 		}
 
-		log.Printf(
-			"Generated order intent: %s %s %.4f @ %.2f",
-			intent.Side,
-			intent.Symbol,
-			intent.Quantity,
-			intent.Price,
-		)
+		log.Printf("[Trace: %s] Generated order intent: %s %s %.4f @ %.2f",env.TraceID, intent.Side, intent.Symbol, intent.Quantity, intent.Price)
 
-		if err := message.Ack(false); err != nil {
-			log.Printf("Failed to ack message: %v", err)
-		}
+		_ = message.Ack(false)
+
 	}
 }
