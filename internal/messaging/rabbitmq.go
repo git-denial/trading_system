@@ -2,6 +2,8 @@ package messaging
 
 import (
 	"fmt"
+	"context"
+	"time"
 	"trading-system/constants"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
@@ -84,14 +86,12 @@ func (r *RabbitMQ) ChannelWithConfirm() (*amqp.Channel, error) {
 	return ch, nil
 }
 
-// PublishPersistent writes to disk AND waits for broker ACK
 func (r *RabbitMQ) PublishPersistent(
 	ch *amqp.Channel,
 	exchange string,
 	routingKey string,
 	body []byte,
 ) error {
-	// Publish with confirmation
 	deferredConfirm, err := ch.PublishWithDeferredConfirm(
 		exchange,
 		routingKey,
@@ -107,10 +107,13 @@ func (r *RabbitMQ) PublishPersistent(
 		return fmt.Errorf("failed to publish: %w", err)
 	}
 
-	// Wait for RabbitMQ to acknowledge the message
-	confirmed, err := deferredConfirm.WaitContext(ch.Context())
+	// 5-second timeout for RabbitMQ to flush to disk
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	confirmed, err := deferredConfirm.WaitContext(ctx)
 	if err != nil {
-		return fmt.Errorf("waiting for confirm: %w", err)
+		return fmt.Errorf("timed out waiting for broker confirm: %w", err)
 	}
 	if !confirmed {
 		return fmt.Errorf("message was nacked by broker")

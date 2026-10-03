@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"trading-system/constants"
 	"trading-system/internal/messaging"
 )
 
@@ -18,8 +19,13 @@ func main() {
 	}
 	defer ch.Close()
 
-	// 1. Declare all exchanges
-	exchanges := []string{"market", "signals", "orders", "fills"}
+	// 1. Declare exchanges (signals removed, positions added)
+	exchanges := []string{
+		constants.ExchangeMarket,    // "market"
+		constants.ExchangeOrders,    // "orders"
+		constants.ExchangeFills,     // "fills"
+		constants.ExchangePositions, // "positions"
+	}
 	for _, ex := range exchanges {
 		if err := ch.ExchangeDeclare(ex, "topic", true, false, false, false, nil); err != nil {
 			log.Fatalf("Failed to declare exchange %s: %v", ex, err)
@@ -27,20 +33,20 @@ func main() {
 		log.Printf("✔ Exchange: %s", ex)
 	}
 
-	// 2. Declare all queues & bindings
+	// 2. Declare all queues & precise topic bindings
 	type binding struct {
-		queue       string
-		exchange    string
-		routingKey  string
+		queue      string
+		exchange   string
+		routingKey string
 	}
 
 	topology := []binding{
-		{queue: "strategy.market-data", exchange: "market",  routingKey: "tick.*"},
-		{queue: "risk.signals",         exchange: "signals", routingKey: "signal.*"},
-		{queue: "execution.orders",     exchange: "orders",  routingKey: "order.*"},
-		{queue: "position.fills",       exchange: "fills",   routingKey: "order.filled"},
+		{queue: constants.QueueStrategyMarketData, exchange: constants.ExchangeMarket, routingKey: "tick.#"},
+		{queue: constants.QueueRiskIntents, exchange: constants.ExchangeOrders, routingKey: "order.intent.#"},
+		{queue: constants.QueueExecutionOrders, exchange: constants.ExchangeOrders, routingKey: "order.created.#"},
+		{queue: constants.QueuePositionFills, exchange: constants.ExchangeFills, routingKey: constants.RoutingKeyOrderFilled},
+		{queue: constants.QueueRiskPositions, exchange: constants.ExchangePositions, routingKey: "position.#"},
 	}
-
 	for _, b := range topology {
 		_, err := ch.QueueDeclare(b.queue, true, false, false, false, nil)
 		if err != nil {

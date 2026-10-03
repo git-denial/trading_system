@@ -4,122 +4,159 @@ import (
 	"encoding/json"
 	"log"
 	"time"
+
 	"github.com/google/uuid"
 
+	"trading-system/constants"
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
 )
 
+// Risk limits
+const (
+	MaxOrderQuantity = 1.0      // Maximum contracts/coins per order
+	MaxNotionalValue = 50000.0 // Maximum $ value per order (Price * Quantity)
+)
+
 func main() {
+	// 1. Connect to RabbitMQ using centralized config/defaults
 	rabbit, err := messaging.NewRabbitMQ()
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("Risk engine failed to connect to RabbitMQ: %v", err)
 	}
 	defer rabbit.Close()
 
+	// 2. Open a channel with Publisher Confirms enabled
 	ch, err := rabbit.ChannelWithConfirm()
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("Failed to open channel with confirms: %v", err)
 	}
 	defer ch.Close()
 
-
-	messages, err := rabbit.ConsumeWithQoS(ch,"risk.signals",10)
+	// 3. Start consuming intents with a prefetch limit (QoS = 10)
+	messages, err := rabbit.ConsumeWithQoS(
+		ch,
+		constants.QueueRiskIntents,
+		10,
+	)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("Failed to consume risk intents: %v", err)
 	}
 
 	log.Println("Risk engine started")
-	log.Println("Waiting for trading signals...")
+	log.Println("Waiting for order intents...")
 
 	for message := range messages {
-		// 1. Decode incoming message payload
-		var signal events.TradingSignal
-		if err := json.Unmarshal(message.Body, &signal); err != nil {
-			log.Printf("Failed to decode signal: %v", err)
-			if err := message.Nack(false, false); err != nil {
-				log.Printf("Failed to nack message: %v", err)
-			}
+		// -------------------------------------------------------------
+		// 1. Decode incoming OrderIntent
+		// -------------------------------------------------------------
+		var intent events.OrderIntent
+		if err := json.Unmarshal(message.Body, &intent); err != nil {
+			log.Printf("Failed to decode order intent: %v", err)
+			// Malformed JSON cannot be retried; drop it
+			_ = message.Nack(false, false)
 			continue
 		}
 
 		log.Printf(
-			"Received signal: %s %s %.4f @ %.2f",
-			signal.Side,
-			signal.Symbol,
-			signal.Quantity,
-			signal.Price,
+			"Evaluating Intent [%s]: %s %s %.4f @ %.2f (SignalID: %s)",
+			intent.ID,
+			intent.Side,
+			intent.Symbol,
+			intent.Quantity,
+			intent.Price,
+			intent.SignalID,
 		)
 
-		// 2. Perform risk checks
-		if signal.Quantity > 1.0 {
+		// -------------------------------------------------------------
+		// 2. Pre-Trade Risk Checks
+		// -------------------------------------------------------------
+		notional := intent.Price * intent.Quantity
+
+		// Check A: Basic sanity checks
+		if intent.Quantity <= 0 || intent.Price <= 0 {
+			log.Printf("Risk REJECTED [%s]: invalid quantity or price", intent.ID)
+			_ = message.Ack(false)
+			continue
+		}
+
+		// Check B: Max quantity threshold
+		if intent.Quantity > MaxOrderQuantity {
 			log.Printf(
-				"Risk rejected: quantity %.4f exceeds limit",
-				signal.Quantity,
+				"Risk REJECTED [%s]: quantity %.4f exceeds max limit %.4f",
+				intent.ID,
+				intent.Quantity,
+				MaxOrderQuantity,
 			)
-			// Acknowledge rejected signal so it is consumed and removed from queue
-			if err := message.Ack(false); err != nil {
-				log.Printf("Failed to ack rejected signal: %v", err)
-			}
+			_ = message.Ack(false)
 			continue
 		}
 
-		log.Printf(
-			"Risk approved: %s %s %.4f @ %.2f",
-			signal.Side,
-			signal.Symbol,
-			signal.Quantity,
-			signal.Price,
-		)
+		// Check C: Notional exposure threshold (Price * Quantity)
+		if notional > MaxNotionalValue {
+			log.Printf(
+				"Risk REJECTED [%s]: notional $%.2f exceeds max limit $%.2f",
+				intent.ID,
+				notional,
+				MaxNotionalValue,
+			)
+			_ = message.Ack(false)
+			continue
+		}
 
+		// -------------------------------------------------------------
+		// 3. Risk APPROVED: Mint official firm OrderCreated event
+		// -------------------------------------------------------------
 		orderID := uuid.NewString()
 
-		// 3. Create Order Intent
-		order := events.OrderIntent{
-			ID:       orderID,
-			SignalID: signal.ID,
-			Symbol:   signal.Symbol,
-			Side:     signal.Side,
-			Quantity: signal.Quantity,
-			Price:    signal.Price,
+		order := events.OrderCreated{
+			OrderID:  orderID,
+			SignalID: intent.SignalID,
+			Symbol:   intent.Symbol,
+			Side:     intent.Side,
+			Quantity: intent.Quantity,
+			Price:    intent.Price,
 			Time:     time.Now().UnixMilli(),
 		}
 
 		body, err := json.Marshal(order)
 		if err != nil {
-			log.Printf("Failed to encode order: %v", err)
-			if err := message.Nack(false, false); err != nil {
-				log.Printf("Failed to nack message: %v", err)
-			}
+			log.Printf("Failed to encode OrderCreated event: %v", err)
+			_ = message.Nack(false, false)
 			continue
 		}
 
-		// 4. Publish Order
-		if err := rabbit.PublishPersistent(
+		// -------------------------------------------------------------
+		// 4. Publish OrderCreated (Persistent + Wait for Publisher Confirm)
+		// -------------------------------------------------------------
+		err = rabbit.PublishPersistent(
 			ch,
-			"orders",
-			"order."+order.Symbol,
+			constants.ExchangeOrders,
+			constants.RoutingKeyOrderCreated+order.Symbol,
 			body,
-		); err != nil {
-			log.Printf("Failed to publish order: %v", err)
-			// Requeue message if publishing fails
-			if err := message.Nack(false, true); err != nil {
-				log.Printf("Failed to nack message: %v", err)
-			}
+		)
+		if err != nil {
+			log.Printf("Failed to publish approved order to RabbitMQ: %v", err)
+			// Requeue intent so it can be re-evaluated when the broker recovers
+			_ = message.Nack(false, true)
 			continue
 		}
 
 		log.Printf(
-			"Order approved and published: %s %s %.4f @ %.2f",
+			"Risk APPROVED: Order created [%s] for intent [%s]: %s %s %.4f @ %.2f",
+			order.OrderID,
+			intent.ID,
 			order.Side,
 			order.Symbol,
 			order.Quantity,
 			order.Price,
 		)
 
-		// 5. Acknowledge original signal after successful processing
+		// -------------------------------------------------------------
+		// 5. Acknowledge incoming intent ONLY after outgoing order is confirmed
+		// -------------------------------------------------------------
 		if err := message.Ack(false); err != nil {
-			log.Printf("Failed to ack signal: %v", err)
+			log.Printf("Failed to ack intent message: %v", err)
 		}
 	}
 }

@@ -3,9 +3,11 @@ package main
 import (
 	"encoding/json"
 	"log"
+	"time"
 
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
+	"trading-system/constants"
 )
 
 type Position struct {
@@ -20,7 +22,7 @@ func main() {
 	}
 	defer rabbit.Close()
 
-	ch, err := rabbit.Channel()
+	ch, err := rabbit.ChannelWithConfirm()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -62,6 +64,22 @@ func main() {
 				pos.Average = 0
 			}
 		}
+
+		// Publish the new balance/inventory
+		update := events.PositionUpdated{
+		    Symbol:   fill.Symbol,
+		    Quantity: pos.Quantity,
+		    Average:  pos.Average,
+		    Time:     time.Now().UnixMilli(),
+		}
+
+		updateBody, _ := json.Marshal(update)
+		_ = rabbit.PublishPersistent(
+		    ch, 
+		    constants.ExchangePositions, 
+		    constants.RoutingKeyPositionUpdate+fill.Symbol, 
+		    updateBody,
+		)
 
 		log.Printf(
 			"Position updated: [%s] Quantity=%.4f AvgPrice=%.2f (Fill: %s %.4f @ %.2f)",

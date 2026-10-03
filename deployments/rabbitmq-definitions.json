@@ -4,21 +4,23 @@
     { "name": "/" }
   ],
   "exchanges": [
-    { "name": "market",  "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
-    { "name": "signals", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
-    { "name": "orders",  "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
-    { "name": "fills",   "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} }
+    { "name": "market", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
+    { "name": "orders", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
+    { "name": "fills", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} },
+    { "name": "positions", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} }
   ],
   "queues": [
-    { "name": "strategy.market-data", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} },
-    { "name": "risk.signals",          "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} },
-    { "name": "execution.orders",      "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} },
-    { "name": "position.fills",        "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} }
+    { "name": "strategy-market-data", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} },
+    { "name": "risk-intents", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} },
+    { "name": "execution-orders", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} },
+    { "name": "position-fills", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} },
+    { "name": "risk-positions", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} }
   ],
   "bindings": [
-    { "source": "market",  "vhost": "/", "destination": "strategy.market-data", "destination_type": "queue", "routing_key": "tick.*", "arguments": {} },
-    { "source": "signals", "vhost": "/", "destination": "risk.signals",          "destination_type": "queue", "routing_key": "signal.*", "arguments": {} },
-    { "source": "orders",  "vhost": "/", "destination": "execution.orders",      "destination_type": "queue", "routing_key": "order.*", "arguments": {} },
-    { "source": "fills",   "vhost": "/", "destination": "position.fills",        "destination_type": "queue", "routing_key": "order.filled", "arguments": {} }
+    { "source": "market", "vhost": "/", "destination": "strategy.market-data", "destination_type": "queue", "routing_key": "tick.#", "arguments": {} },
+    { "source": "orders", "vhost": "/", "destination": "risk.intents", "destination_type": "queue", "routing_key": "order.intent.#", "arguments": {} },
+    { "source": "orders", "vhost": "/", "destination": "execution.orders", "destination_type": "queue", "routing_key": "order.created.#", "arguments": {} },
+    { "source": "fills", "vhost": "/", "destination": "position.fills", "destination_type": "queue", "routing_key": "order.filled", "arguments": {} },
+    { "source": "positions", "vhost": "/", "destination": "risk.positions", "destination_type": "queue", "routing_key": "position.#", "arguments": {} }
   ]
 }

@@ -7,6 +7,7 @@ import (
 
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
+	"trading-system/constants"
 
 	"github.com/google/uuid"
 )
@@ -57,8 +58,9 @@ func main() {
 		
 				// Temporary strategy:
 		// generate a BUY signal for every tick.
-		signal := events.TradingSignal{
+		intent := events.OrderIntent{
 			ID:       uuid.NewString(),
+			SignalID: uuid.NewString(),
 			Symbol:   tick.Symbol,
 			Side:     "BUY",
 			Quantity: 0.01,
@@ -66,9 +68,9 @@ func main() {
 			Time:     time.Now().UnixMilli(),
 		}
 
-		body, err := json.Marshal(signal)
+		body, err := json.Marshal(intent)
 		if err != nil {
-			log.Printf("Failed to encode signal: %v", err)
+			log.Printf("Failed to encode order intent: %v", err)
 
 			if err := message.Nack(false, false); err != nil {
 				log.Printf("Failed to nack message: %v", err)
@@ -79,8 +81,8 @@ func main() {
 
 		if err := rabbit.Publish(
 			ch,
-			"signals",
-			"signal."+signal.Symbol,
+			constants.ExchangeOrders, 
+			constants.RoutingKeyOrderIntent+intent.Symbol, 
 			body,
 		); err != nil {
 			log.Printf("Failed to publish signal: %v", err)
@@ -94,11 +96,11 @@ func main() {
 		}
 
 		log.Printf(
-			"Generated signal: %s %s %.4f @ %.2f",
-			signal.Side,
-			signal.Symbol,
-			signal.Quantity,
-			signal.Price,
+			"Generated order intent: %s %s %.4f @ %.2f",
+			intent.Side,
+			intent.Symbol,
+			intent.Quantity,
+			intent.Price,
 		)
 
 		if err := message.Ack(false); err != nil {
