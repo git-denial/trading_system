@@ -1,10 +1,16 @@
 package main
 
 import (
+	"context"
 	"log"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	amqp "github.com/rabbitmq/amqp091-go"
 
 	"trading-system/constants"
 	"trading-system/internal/messaging"
@@ -13,140 +19,232 @@ import (
 
 // Risk limits
 const (
-	MaxOrderQuantity = 1.0      // Maximum contracts/coins per order
-	MaxNotionalValue = 50000.0 // Maximum $ value per order (Price * Quantity)
+	MaxOrderQuantity    = 1.0     // Max quantity per single order
+	MaxNotionalValue    = 50000.0 // Max $ value per single order
+	MaxPositionQuantity = 0.2     // Max cumulative inventory holding per symbol
 )
 
+// In-memory thread-safe position store
+type AccountState struct {
+	mu        sync.RWMutex
+	positions map[string]float64
+}
+
 func main() {
-	// 1. Connect to RabbitMQ using centralized config/defaults
+	// 1. Setup graceful shutdown context
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// 2. Connect to RabbitMQ
 	rabbit, err := messaging.NewRabbitMQ()
 	if err != nil {
 		log.Fatalf("Risk engine failed to connect to RabbitMQ: %v", err)
 	}
 	defer rabbit.Close()
 
-	// 2. Open a channel with Publisher Confirms enabled
-	ch, err := rabbit.ChannelWithConfirm()
+	// 3. Open dedicated channels for each worker
+	orderCh, err := rabbit.ChannelWithConfirm()
 	if err != nil {
-		log.Fatalf("Failed to open channel with confirms: %v", err)
+		log.Fatalf("Failed to open order channel: %v", err)
 	}
-	defer ch.Close()
+	defer orderCh.Close()
 
-	// 3. Start consuming intents with a prefetch limit (QoS = 10)
-	messages, err := rabbit.ConsumeWithQoS(
-		ch,
-		constants.QueueRiskIntents,
-		10,
-	)
+	posCh, err := rabbit.Channel()
 	if err != nil {
-		log.Fatalf("Failed to consume risk intents: %v", err)
+		log.Fatalf("Failed to open position channel: %v", err)
+	}
+	defer posCh.Close()
+
+	state := &AccountState{
+		positions: make(map[string]float64),
 	}
 
-	log.Println("Risk engine started")
-	log.Println("Waiting for order intents...")
+	var wg sync.WaitGroup
 
-	for message := range messages {
+	// -------------------------------------------------------------
+	// GOROUTINE 1: Position Tracker Worker
+	// -------------------------------------------------------------
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runPositionWorker(ctx, rabbit, posCh, state)
+	}()
 
-		env, err := events.Unwrap(message.Body)
-		if err != nil {
-			log.Printf("Failed to unwrap envelope: %v", err)
-			_ = message.Nack(false, false)
-			continue
+	// -------------------------------------------------------------
+	// GOROUTINE 2: Order Intent Evaluator Worker
+	// -------------------------------------------------------------
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runIntentWorker(ctx, rabbit, orderCh, state)
+	}()
+
+	log.Println("Risk engine started with 2 workers. Press Ctrl+C to stop.")
+
+	// Wait for shutdown signal
+	<-ctx.Done()
+	log.Println("Shutdown signal received. Waiting for workers to finish...")
+
+	// Close channels to unblock message delivery channels
+	_ = orderCh.Close()
+	_ = posCh.Close()
+
+	wg.Wait()
+	log.Println("Risk engine stopped cleanly.")
+}
+
+// ---------------------------------------------------------------------
+// Worker 1: Consumes position updates and updates internal inventory
+// ---------------------------------------------------------------------
+func runPositionWorker(
+	ctx context.Context,
+	rabbit *messaging.RabbitMQ,
+	ch *amqp.Channel,
+	state *AccountState,
+) {
+	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskPositions, 50)
+	if err != nil {
+		log.Printf("Position worker error: %v", err)
+		return
+	}
+
+	log.Println("✔ Position Worker active: consuming risk.positions")
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("Position Worker exiting...")
+			return
+		case msg, ok := <-messages:
+			if !ok {
+				return
+			}
+
+			env, err := events.Unwrap(msg.Body)
+			if err != nil {
+				_ = msg.Nack(false, false)
+				continue
+			}
+
+			var posUpdate events.PositionUpdated
+			if err := env.Unpack(&posUpdate); err != nil {
+				_ = msg.Nack(false, false)
+				continue
+			}
+
+			state.mu.Lock()
+			state.positions[posUpdate.Symbol] = posUpdate.Quantity
+			currentQty := state.positions[posUpdate.Symbol]
+			state.mu.Unlock()
+
+			log.Printf("[Trace: %s] [Position Worker] %s inventory updated = %.4f",
+				env.TraceID, posUpdate.Symbol, currentQty)
+
+			_ = msg.Ack(false)
 		}
-		// -------------------------------------------------------------
-		// 1. Decode incoming OrderIntent
-		// -------------------------------------------------------------
-		var intent events.OrderIntent
-		if err := env.Unpack(&intent); err != nil {
-			log.Printf("Failed to decode order intent: %v", err)
-			_ = message.Nack(false, false)
-			continue
-		}
+	}
+}
 
-		log.Printf("[Trace: %s] Evaluating Intent [%s]: %s %s %.4f @ %.2f",env.TraceID, intent.ID, intent.Side, intent.Symbol, intent.Quantity, intent.Price)
+// ---------------------------------------------------------------------
+// Worker 2: Consumes order intents, validates risk, approves orders
+// ---------------------------------------------------------------------
+func runIntentWorker(
+	ctx context.Context,
+	rabbit *messaging.RabbitMQ,
+	ch *amqp.Channel,
+	state *AccountState,
+) {
+	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskIntents, 10)
+	if err != nil {
+		log.Printf("Intent worker error: %v", err)
+		return
+	}
 
+	log.Println("✔ Intent Worker active: consuming risk.intents")
 
-		// -------------------------------------------------------------
-		// 2. Pre-Trade Risk Checks
-		// -------------------------------------------------------------
-		notional := intent.Price * intent.Quantity
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("Intent Worker exiting...")
+			return
+		case msg, ok := <-messages:
+			if !ok {
+				return
+			}
 
-		// Check A: Basic sanity checks
-		if intent.Quantity <= 0 || intent.Price <= 0 {
-			log.Printf("[Trace: %s] Risk REJECTED intent [%s]", env.TraceID, intent.ID)
-			_ = message.Ack(false)
-			continue
-		}
+			env, err := events.Unwrap(msg.Body)
+			if err != nil {
+				log.Printf("Failed to unwrap envelope: %v", err)
+				_ = msg.Nack(false, false)
+				continue
+			}
 
-		// Check B: Max quantity threshold
-		if intent.Quantity > MaxOrderQuantity {
-			log.Printf(
-				"Risk REJECTED [%s]: quantity %.4f exceeds max limit %.4f",
-				intent.ID,
-				intent.Quantity,
-				MaxOrderQuantity,
+			var intent events.OrderIntent
+			if err := env.Unpack(&intent); err != nil {
+				log.Printf("Failed to unpack OrderIntent: %v", err)
+				_ = msg.Nack(false, false)
+				continue
+			}
+
+			// 1. Basic sanity checks
+			notional := intent.Price * intent.Quantity
+			if intent.Quantity <= 0 || intent.Price <= 0 ||
+				intent.Quantity > MaxOrderQuantity || notional > MaxNotionalValue {
+				log.Printf("[Trace: %s] [Intent Worker] Risk REJECTED intent [%s]", env.TraceID, intent.ID)
+				_ = msg.Ack(false)
+				continue
+			}
+
+			// 2. Cumulative Position Limit Check
+			state.mu.RLock()
+			currentPos := state.positions[intent.Symbol]
+			state.mu.RUnlock()
+
+			projectedPos := currentPos + intent.Quantity
+			if intent.Side == "SELL" {
+				projectedPos = currentPos - intent.Quantity
+			}
+
+			if projectedPos > MaxPositionQuantity {
+				log.Printf("[Trace: %s] [Intent Worker] REJECTED: projected %.4f exceeds limit %.4f",
+					env.TraceID, projectedPos, MaxPositionQuantity)
+				_ = msg.Ack(false)
+				continue
+			}
+
+			// 3. Approved: Publish OrderCreated
+			order := events.OrderCreated{
+				OrderID:  uuid.NewString(),
+				SignalID: intent.SignalID,
+				Symbol:   intent.Symbol,
+				Side:     intent.Side,
+				Quantity: intent.Quantity,
+				Price:    intent.Price,
+				Time:     time.Now().UnixMilli(),
+			}
+
+			body, err := events.Wrap(events.EventTypeOrderCreated, env.TraceID, order)
+			if err != nil {
+				_ = msg.Nack(false, false)
+				continue
+			}
+
+			err = rabbit.PublishPersistent(
+				ch,
+				constants.ExchangeOrders,
+				constants.RoutingKeyOrderCreated+order.Symbol,
+				body,
 			)
-			_ = message.Ack(false)
-			continue
+			if err != nil {
+				log.Printf("Failed to publish approved order: %v", err)
+				_ = msg.Nack(false, true)
+				continue
+			}
+
+			log.Printf("[Trace: %s] [Intent Worker] APPROVED: Order [%s] for intent [%s]",
+				env.TraceID, order.OrderID, intent.ID)
+
+			_ = msg.Ack(false)
 		}
-
-		// Check C: Notional exposure threshold (Price * Quantity)
-		if notional > MaxNotionalValue {
-			log.Printf(
-				"Risk REJECTED [%s]: notional $%.2f exceeds max limit $%.2f",
-				intent.ID,
-				notional,
-				MaxNotionalValue,
-			)
-			_ = message.Ack(false)
-			continue
-		}
-
-		// -------------------------------------------------------------
-		// 3. Risk APPROVED: Mint official firm OrderCreated event
-		// -------------------------------------------------------------
-		orderID := uuid.NewString()
-
-		order := events.OrderCreated{
-			OrderID:  orderID,
-			SignalID: intent.SignalID,
-			Symbol:   intent.Symbol,
-			Side:     intent.Side,
-			Quantity: intent.Quantity,
-			Price:    intent.Price,
-			Time:     time.Now().UnixMilli(),
-		}
-
-		body, err := events.Wrap(events.EventTypeOrderCreated, env.TraceID, order)
-		if err != nil {
-			log.Printf("Failed to wrap OrderCreated event: %v", err)
-			_ = message.Nack(false, false)
-			continue
-		}
-
-		// -------------------------------------------------------------
-		// 4. Publish OrderCreated (Persistent + Wait for Publisher Confirm)
-		// -------------------------------------------------------------
-		err = rabbit.PublishPersistent(
-			ch,
-			constants.ExchangeOrders,
-			constants.RoutingKeyOrderCreated+order.Symbol,
-			body,
-		)
-		if err != nil {
-			log.Printf("Failed to publish approved order to RabbitMQ: %v", err)
-			// Requeue intent so it can be re-evaluated when the broker recovers
-			_ = message.Nack(false, true)
-			continue
-		}
-
-
-		// -------------------------------------------------------------
-		// 5. Acknowledge incoming intent ONLY after outgoing order is confirmed
-		// -------------------------------------------------------------
-
-		log.Printf("[Trace: %s] Risk APPROVED: Order created [%s]", env.TraceID, order.OrderID)
-		_ = message.Ack(false)
-
 	}
 }
