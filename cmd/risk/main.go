@@ -140,15 +140,6 @@ func main() {
 			continue
 		}
 
-		log.Printf(
-			"Risk APPROVED: Order created [%s] for intent [%s]: %s %s %.4f @ %.2f",
-			order.OrderID,
-			intent.ID,
-			order.Side,
-			order.Symbol,
-			order.Quantity,
-			order.Price,
-		)
 
 		// -------------------------------------------------------------
 		// 5. Acknowledge incoming intent ONLY after outgoing order is confirmed
