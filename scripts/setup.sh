@@ -15,19 +15,10 @@ rabbitmqadmin declare queue name=position.fills durable=true
 rabbitmqadmin declare queue name=risk.positions durable=true
 
 # 3. Declare Bindings
-# Market Data -> Strategy
 rabbitmqadmin declare binding source=market destination=strategy-market-data routing_key="tick.#"
-
-# Strategy -> Risk (Intents via orders exchange)
-rabbitmqadmin declare binding source=orders destination=risk-intents routing_key="order.intent.#"
-
-# Risk -> Execution (Only risk-approved orders)
-rabbitmqadmin declare binding source=orders destination=execution-orders routing_key="order.created.#"
-
-# Execution -> Position (Fills)
-rabbitmqadmin declare binding source=fills destination=position-fills routing_key="order.filled"
-
-# Position -> Risk (Inventory updates)
-rabbitmqadmin declare binding source=positions destination=risk-positions routing_key="position.#"
+rabbitmqadmin declare binding source=orders destination=risk.intents routing_key="order.intent.#"
+rabbitmqadmin declare binding source=orders destination=execution.orders routing_key="order.created.#"
+rabbitmqadmin declare binding source=fills destination=position.fills routing_key="order.filled"
+rabbitmqadmin declare binding source=positions destination=risk.positions routing_key="position.#"
 
 echo "Topology ready."
