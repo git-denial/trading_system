@@ -40,6 +40,7 @@ type OrderFilled struct {
 type PositionUpdated struct {
 	Symbol   string  `json:"symbol"`
 	Quantity float64 `json:"quantity"`
+	RealizedPnL float64 `json:"realized_pnl"`
 	Average  float64 `json:"average"`
 	Time     int64   `json:"time"`
 }
