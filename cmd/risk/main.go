@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"sync"
@@ -17,32 +18,111 @@ import (
 	"trading-system/pkg/events"
 )
 
-// Risk limits
 const (
-	MaxOrderQuantity    = 1.0     // Max quantity per single order
-	MaxNotionalValue    = 50000.0 // Max $ value per single order
-	MaxPositionQuantity = 0.2     // Max cumulative inventory holding per symbol
+	MaxOrderQuantity    = 0.5
+	MaxNotionalValue    = 50000.0
+	MaxPositionQuantity = 0.2
 )
 
-// In-memory thread-safe position store
+type OrderStatus string
+
+const (
+	StatusReserved  OrderStatus = "RESERVED"  // Risk approved, waiting for venue ack
+	StatusSubmitted OrderStatus = "SUBMITTED" // Venue confirmed working order
+)
+
+type InFlightOrder struct {
+	OrderID     string
+	Symbol      string
+	Side        string
+	Quantity    float64
+	Price       float64
+	Status      OrderStatus
+	ExecutionID string
+	UpdatedAt   time.Time
+}
+
 type AccountState struct {
-	mu        sync.RWMutex
-	positions map[string]float64
+	mu             sync.RWMutex
+	positions      map[string]float64        // Settled inventory from position service
+	inFlightOrders map[string]*InFlightOrder // Working/unfilled orders
+}
+
+func NewAccountState() *AccountState {
+	return &AccountState{
+		positions:      make(map[string]float64),
+		inFlightOrders: make(map[string]*InFlightOrder),
+	}
+}
+
+// Calculate effective exposure: Settled + Net In-Flight
+func (s *AccountState) ProjectedPosition(symbol, side string, qty float64) float64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	net := s.positions[symbol]
+
+	for _, order := range s.inFlightOrders {
+		if order.Symbol == symbol {
+			if order.Side == "BUY" {
+				net += order.Quantity
+			} else if order.Side == "SELL" {
+				net -= order.Quantity
+			}
+		}
+	}
+
+	if side == "BUY" {
+		net += qty
+	} else if side == "SELL" {
+		net -= qty
+	}
+
+	return net
+}
+
+func (s *AccountState) Reserve(order events.OrderCreated) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.inFlightOrders[order.OrderID] = &InFlightOrder{
+		OrderID:   order.OrderID,
+		Symbol:    order.Symbol,
+		Side:      order.Side,
+		Quantity:  order.Quantity,
+		Price:     order.Price,
+		Status:    StatusReserved,
+		UpdatedAt: time.Now(),
+	}
+}
+
+func (s *AccountState) MarkSubmitted(orderID, execID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if order, exists := s.inFlightOrders[orderID]; exists {
+		order.Status = StatusSubmitted
+		order.ExecutionID = execID
+		order.UpdatedAt = time.Now()
+	}
+}
+
+func (s *AccountState) Release(orderID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.inFlightOrders, orderID)
 }
 
 func main() {
-	// 1. Setup graceful shutdown context
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// 2. Connect to RabbitMQ
 	rabbit, err := messaging.NewRabbitMQ()
 	if err != nil {
 		log.Fatalf("Risk engine failed to connect to RabbitMQ: %v", err)
 	}
 	defer rabbit.Close()
 
-	// 3. Open dedicated channels for each worker
 	orderCh, err := rabbit.ChannelWithConfirm()
 	if err != nil {
 		log.Fatalf("Failed to open order channel: %v", err)
@@ -55,65 +135,56 @@ func main() {
 	}
 	defer posCh.Close()
 
-	state := &AccountState{
-		positions: make(map[string]float64),
+	lifecycleCh, err := rabbit.Channel()
+	if err != nil {
+		log.Fatalf("Failed to open lifecycle channel: %v", err)
 	}
+	defer lifecycleCh.Close()
 
+	state := NewAccountState()
 	var wg sync.WaitGroup
 
-	// -------------------------------------------------------------
-	// GOROUTINE 1: Position Tracker Worker
-	// -------------------------------------------------------------
+	// WORKER 1: Position Updates
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		runPositionWorker(ctx, rabbit, posCh, state)
 	}()
 
-	// -------------------------------------------------------------
-	// GOROUTINE 2: Order Intent Evaluator Worker
-	// -------------------------------------------------------------
+	// WORKER 2: Order Intent Evaluator
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		runIntentWorker(ctx, rabbit, orderCh, state)
 	}()
 
-	log.Println("Risk engine started with 2 workers. Press Ctrl+C to stop.")
+	// WORKER 3: Order Lifecycle Tracker (Submitted & Filled)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runOrderLifecycleWorker(ctx, rabbit, lifecycleCh, state)
+	}()
 
-	// Wait for shutdown signal
+	log.Println("Risk engine started with 3 workers. Press Ctrl+C to stop.")
+
 	<-ctx.Done()
 	log.Println("Shutdown signal received. Waiting for workers to finish...")
-
-	// Close channels to unblock message delivery channels
-	_ = orderCh.Close()
-	_ = posCh.Close()
 
 	wg.Wait()
 	log.Println("Risk engine stopped cleanly.")
 }
 
-// ---------------------------------------------------------------------
-// Worker 1: Consumes position updates and updates internal inventory
-// ---------------------------------------------------------------------
-func runPositionWorker(
-	ctx context.Context,
-	rabbit *messaging.RabbitMQ,
-	ch *amqp.Channel,
-	state *AccountState,
-) {
+// Worker 1: Consumes Settled Inventory
+func runPositionWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState) {
 	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskPositions, 50)
 	if err != nil {
 		log.Printf("Position worker error: %v", err)
 		return
 	}
 
-	log.Println("✔ Position Worker active: consuming risk.positions")
-
 	for {
 		select {
 		case <-ctx.Done():
-			log.Println("Position Worker exiting...")
 			return
 		case msg, ok := <-messages:
 			if !ok {
@@ -134,38 +205,27 @@ func runPositionWorker(
 
 			state.mu.Lock()
 			state.positions[posUpdate.Symbol] = posUpdate.Quantity
-			currentQty := state.positions[posUpdate.Symbol]
 			state.mu.Unlock()
 
-			log.Printf("[Trace: %s] [Position Worker] %s inventory updated = %.4f",
-				env.TraceID, posUpdate.Symbol, currentQty)
+			log.Printf("[Trace: %s] [Risk-Position] Settled inventory %s = %.4f",
+				env.TraceID, posUpdate.Symbol, posUpdate.Quantity)
 
 			_ = msg.Ack(false)
 		}
 	}
 }
 
-// ---------------------------------------------------------------------
-// Worker 2: Consumes order intents, validates risk, approves orders
-// ---------------------------------------------------------------------
-func runIntentWorker(
-	ctx context.Context,
-	rabbit *messaging.RabbitMQ,
-	ch *amqp.Channel,
-	state *AccountState,
-) {
+// Worker 2: Evaluates Intents against Settled + In-Flight exposure
+func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState) {
 	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskIntents, 10)
 	if err != nil {
 		log.Printf("Intent worker error: %v", err)
 		return
 	}
 
-	log.Println("✔ Intent Worker active: consuming risk.intents")
-
 	for {
 		select {
 		case <-ctx.Done():
-			log.Println("Intent Worker exiting...")
 			return
 		case msg, ok := <-messages:
 			if !ok {
@@ -174,45 +234,33 @@ func runIntentWorker(
 
 			env, err := events.Unwrap(msg.Body)
 			if err != nil {
-				log.Printf("Failed to unwrap envelope: %v", err)
 				_ = msg.Nack(false, false)
 				continue
 			}
 
 			var intent events.OrderIntent
 			if err := env.Unpack(&intent); err != nil {
-				log.Printf("Failed to unpack OrderIntent: %v", err)
 				_ = msg.Nack(false, false)
 				continue
 			}
 
-			// 1. Basic sanity checks
 			notional := intent.Price * intent.Quantity
 			if intent.Quantity <= 0 || intent.Price <= 0 ||
 				intent.Quantity > MaxOrderQuantity || notional > MaxNotionalValue {
-				log.Printf("[Trace: %s] [Intent Worker] Risk REJECTED intent [%s]", env.TraceID, intent.ID)
+				log.Printf("[Trace: %s] [Risk-Intent] REJECTED (Sanity check failed): [%s]", env.TraceID, intent.ID)
 				_ = msg.Ack(false)
 				continue
 			}
 
-			// 2. Cumulative Position Limit Check
-			state.mu.RLock()
-			currentPos := state.positions[intent.Symbol]
-			state.mu.RUnlock()
-
-			projectedPos := currentPos + intent.Quantity
-			if intent.Side == "SELL" {
-				projectedPos = currentPos - intent.Quantity
-			}
-
-			if projectedPos > MaxPositionQuantity {
-				log.Printf("[Trace: %s] [Intent Worker] REJECTED: projected %.4f exceeds limit %.4f",
-					env.TraceID, projectedPos, MaxPositionQuantity)
+			// Check combined settled + in-flight exposure (Handles both BUY and SELL)
+			projected := state.ProjectedPosition(intent.Symbol, intent.Side, intent.Quantity)
+			if math.Abs(projected) > MaxPositionQuantity {
+				log.Printf("[Trace: %s] [Risk-Intent] REJECTED: Projected pos %.4f breaches limit %.4f",
+					env.TraceID, projected, MaxPositionQuantity)
 				_ = msg.Ack(false)
 				continue
 			}
 
-			// 3. Approved: Publish OrderCreated
 			order := events.OrderCreated{
 				OrderID:  uuid.NewString(),
 				SignalID: intent.SignalID,
@@ -223,8 +271,13 @@ func runIntentWorker(
 				Time:     time.Now().UnixMilli(),
 			}
 
+			// 1. Immediately reserve exposure in-memory
+			state.Reserve(order)
+
+			// 2. Publish OrderCreated
 			body, err := events.Wrap(events.EventTypeOrderCreated, env.TraceID, order)
 			if err != nil {
+				state.Release(order.OrderID) // rollback on error
 				_ = msg.Nack(false, false)
 				continue
 			}
@@ -236,13 +289,61 @@ func runIntentWorker(
 				body,
 			)
 			if err != nil {
+				state.Release(order.OrderID) // rollback on publish failure
 				log.Printf("Failed to publish approved order: %v", err)
 				_ = msg.Nack(false, true)
 				continue
 			}
 
-			log.Printf("[Trace: %s] [Intent Worker] APPROVED: Order [%s] for intent [%s]",
+			log.Printf("[Trace: %s] [Risk-Intent] APPROVED & RESERVED: Order [%s] for intent [%s]",
 				env.TraceID, order.OrderID, intent.ID)
+
+			_ = msg.Ack(false)
+		}
+	}
+}
+
+// Worker 3: Consumes OrderSubmitted & OrderFilled to manage working state
+func runOrderLifecycleWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState) {
+	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskOrderLifecycle, 50)
+	if err != nil {
+		log.Printf("Lifecycle worker error: %v", err)
+		return
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg, ok := <-messages:
+			if !ok {
+				return
+			}
+
+			env, err := events.Unwrap(msg.Body)
+			if err != nil {
+				_ = msg.Nack(false, false)
+				continue
+			}
+
+			switch env.EventType {
+			case events.EventTypeOrderSubmitted:
+				var submitted events.OrderSubmitted
+				if err := env.Unpack(&submitted); err == nil {
+					state.MarkSubmitted(submitted.OrderID, submitted.ExecutionID)
+					log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] confirmed SUBMITTED at exchange (ExecID: %s)",
+						env.TraceID, submitted.OrderID, submitted.ExecutionID)
+				}
+
+			case events.EventTypeOrderFilled:
+				var filled events.OrderFilled
+				if err := env.Unpack(&filled); err == nil {
+					// Once filled, release in-flight reservation (position update will take over)
+					state.Release(filled.OrderID)
+					log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] FILLED. Released in-flight reservation.",
+						env.TraceID, filled.OrderID)
+				}
+			}
 
 			_ = msg.Ack(false)
 		}

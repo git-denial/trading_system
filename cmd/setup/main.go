@@ -44,8 +44,11 @@ func main() {
 		{queue: constants.QueueStrategyMarketData, exchange: constants.ExchangeMarket, routingKey: "tick.#"},
 		{queue: constants.QueueRiskIntents, exchange: constants.ExchangeOrders, routingKey: "order.intent.#"},
 		{queue: constants.QueueExecutionOrders, exchange: constants.ExchangeOrders, routingKey: "order.created.#"},
+		{queue: constants.QueueRiskOrderLifecycle, exchange: constants.ExchangeOrders, routingKey: "order.submitted.#"},
+		{queue: constants.QueueRiskOrderLifecycle, exchange: constants.ExchangeFills, routingKey: constants.RoutingKeyOrderFilled},
 		{queue: constants.QueuePositionFills, exchange: constants.ExchangeFills, routingKey: constants.RoutingKeyOrderFilled},
 		{queue: constants.QueueRiskPositions, exchange: constants.ExchangePositions, routingKey: "position.#"},
+
 	}
 	for _, b := range topology {
 		_, err := ch.QueueDeclare(b.queue, true, false, false, false, nil)

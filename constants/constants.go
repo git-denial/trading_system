@@ -19,6 +19,7 @@ const (
 	// Queues
 	QueueStrategyMarketData = "strategy.market-data"
 	QueueRiskIntents        = "risk.intents"
+	QueueRiskOrderLifecycle = "risk.orders"
 	QueueExecutionOrders    = "execution.orders"
 	QueuePositionFills      = "position.fills"
 	QueueRiskPositions      = "risk.positions"

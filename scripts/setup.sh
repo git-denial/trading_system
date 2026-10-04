@@ -21,4 +21,8 @@ rabbitmqadmin declare binding source=orders destination=execution.orders routing
 rabbitmqadmin declare binding source=fills destination=position.fills routing_key="order.filled"
 rabbitmqadmin declare binding source=positions destination=risk.positions routing_key="position.#"
 
+rabbitmqadmin declare queue name=risk.orders durable=true
+rabbitmqadmin declare binding source=orders destination=risk.orders routing_key="order.submitted.#"
+rabbitmqadmin declare binding source=fills destination=risk.orders routing_key="order.filled"
+
 echo "Topology ready."
