@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"log"
-	"math"
 	"os"
 	"os/signal"
 	"sync"
@@ -12,31 +11,32 @@ import (
 
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/shopspring/decimal"
 
 	"trading-system/constants"
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
 )
 
-const (
-	MaxOrderQuantity    = 0.5
-	MaxNotionalValue    = 50000.0
-	MaxPositionQuantity = 0.2
+var (
+	MaxOrderQuantity    = decimal.RequireFromString("1.0")
+	MaxNotionalValue    = decimal.RequireFromString("50000.0")
+	MaxPositionQuantity = decimal.RequireFromString("0.2")
 )
 
 type OrderStatus string
 
 const (
-	StatusReserved  OrderStatus = "RESERVED"  // Risk approved, waiting for venue ack
-	StatusSubmitted OrderStatus = "SUBMITTED" // Venue confirmed working order
+	StatusReserved  OrderStatus = "RESERVED"
+	StatusSubmitted OrderStatus = "SUBMITTED"
 )
 
 type InFlightOrder struct {
 	OrderID     string
 	Symbol      string
 	Side        string
-	Quantity    float64
-	Price       float64
+	Quantity    decimal.Decimal
+	Price       decimal.Decimal
 	Status      OrderStatus
 	ExecutionID string
 	UpdatedAt   time.Time
@@ -44,19 +44,18 @@ type InFlightOrder struct {
 
 type AccountState struct {
 	mu             sync.RWMutex
-	positions      map[string]float64        // Settled inventory from position service
-	inFlightOrders map[string]*InFlightOrder // Working/unfilled orders
+	positions      map[string]decimal.Decimal
+	inFlightOrders map[string]*InFlightOrder
 }
 
 func NewAccountState() *AccountState {
 	return &AccountState{
-		positions:      make(map[string]float64),
+		positions:      make(map[string]decimal.Decimal),
 		inFlightOrders: make(map[string]*InFlightOrder),
 	}
 }
 
-// Calculate effective exposure: Settled + Net In-Flight
-func (s *AccountState) ProjectedPosition(symbol, side string, qty float64) float64 {
+func (s *AccountState) ProjectedPosition(symbol, side string, qty decimal.Decimal) decimal.Decimal {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -65,17 +64,17 @@ func (s *AccountState) ProjectedPosition(symbol, side string, qty float64) float
 	for _, order := range s.inFlightOrders {
 		if order.Symbol == symbol {
 			if order.Side == "BUY" {
-				net += order.Quantity
+				net = net.Add(order.Quantity)
 			} else if order.Side == "SELL" {
-				net -= order.Quantity
+				net = net.Sub(order.Quantity)
 			}
 		}
 	}
 
 	if side == "BUY" {
-		net += qty
+		net = net.Add(qty)
 	} else if side == "SELL" {
-		net -= qty
+		net = net.Sub(qty)
 	}
 
 	return net
@@ -150,31 +149,31 @@ func main() {
 		defer wg.Done()
 		runPositionWorker(ctx, rabbit, posCh, state)
 	}()
-
+ 
 	// WORKER 2: Order Intent Evaluator
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		runIntentWorker(ctx, rabbit, orderCh, state)
 	}()
-
+ 
 	// WORKER 3: Order Lifecycle Tracker (Submitted & Filled)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		runOrderLifecycleWorker(ctx, rabbit, lifecycleCh, state)
 	}()
-
+ 
 	log.Println("Risk engine started with 3 workers. Press Ctrl+C to stop.")
-
+ 
 	<-ctx.Done()
 	log.Println("Shutdown signal received. Waiting for workers to finish...")
-
+ 
 	wg.Wait()
 	log.Println("Risk engine stopped cleanly.")
+
 }
 
-// Worker 1: Consumes Settled Inventory
 func runPositionWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState) {
 	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskPositions, 50)
 	if err != nil {
@@ -207,15 +206,14 @@ func runPositionWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp
 			state.positions[posUpdate.Symbol] = posUpdate.Quantity
 			state.mu.Unlock()
 
-			log.Printf("[Trace: %s] [Risk-Position] Settled inventory %s = %.4f",
-				env.TraceID, posUpdate.Symbol, posUpdate.Quantity)
+			log.Printf("[Trace: %s] [Risk-Position] Settled inventory %s = %s",
+				env.TraceID, posUpdate.Symbol, posUpdate.Quantity.StringFixed(4))
 
 			_ = msg.Ack(false)
 		}
 	}
 }
 
-// Worker 2: Evaluates Intents against Settled + In-Flight exposure
 func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState) {
 	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskIntents, 10)
 	if err != nil {
@@ -244,19 +242,18 @@ func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.C
 				continue
 			}
 
-			notional := intent.Price * intent.Quantity
-			if intent.Quantity <= 0 || intent.Price <= 0 ||
-				intent.Quantity > MaxOrderQuantity || notional > MaxNotionalValue {
+			notional := intent.Price.Mul(intent.Quantity)
+			if intent.Quantity.LessThanOrEqual(decimal.Zero) || intent.Price.LessThanOrEqual(decimal.Zero) ||
+				intent.Quantity.GreaterThan(MaxOrderQuantity) || notional.GreaterThan(MaxNotionalValue) {
 				log.Printf("[Trace: %s] [Risk-Intent] REJECTED (Sanity check failed): [%s]", env.TraceID, intent.ID)
 				_ = msg.Ack(false)
 				continue
 			}
 
-			// Check combined settled + in-flight exposure (Handles both BUY and SELL)
 			projected := state.ProjectedPosition(intent.Symbol, intent.Side, intent.Quantity)
-			if math.Abs(projected) > MaxPositionQuantity {
-				log.Printf("[Trace: %s] [Risk-Intent] REJECTED: Projected pos %.4f breaches limit %.4f",
-					env.TraceID, projected, MaxPositionQuantity)
+			if projected.Abs().GreaterThan(MaxPositionQuantity) {
+				log.Printf("[Trace: %s] [Risk-Intent] REJECTED: Projected pos %s breaches limit %s",
+					env.TraceID, projected.StringFixed(4), MaxPositionQuantity.StringFixed(4))
 				_ = msg.Ack(false)
 				continue
 			}
@@ -271,13 +268,11 @@ func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.C
 				Time:     time.Now().UnixMilli(),
 			}
 
-			// 1. Immediately reserve exposure in-memory
 			state.Reserve(order)
 
-			// 2. Publish OrderCreated
 			body, err := events.Wrap(events.EventTypeOrderCreated, env.TraceID, order)
 			if err != nil {
-				state.Release(order.OrderID) // rollback on error
+				state.Release(order.OrderID)
 				_ = msg.Nack(false, false)
 				continue
 			}
@@ -289,7 +284,7 @@ func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.C
 				body,
 			)
 			if err != nil {
-				state.Release(order.OrderID) // rollback on publish failure
+				state.Release(order.OrderID)
 				log.Printf("Failed to publish approved order: %v", err)
 				_ = msg.Nack(false, true)
 				continue
@@ -303,7 +298,6 @@ func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.C
 	}
 }
 
-// Worker 3: Consumes OrderSubmitted & OrderFilled to manage working state
 func runOrderLifecycleWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState) {
 	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskOrderLifecycle, 50)
 	if err != nil {
@@ -338,7 +332,6 @@ func runOrderLifecycleWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch
 			case events.EventTypeOrderFilled:
 				var filled events.OrderFilled
 				if err := env.Unpack(&filled); err == nil {
-					// Once filled, release in-flight reservation (position update will take over)
 					state.Release(filled.OrderID)
 					log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] FILLED. Released in-flight reservation.",
 						env.TraceID, filled.OrderID)

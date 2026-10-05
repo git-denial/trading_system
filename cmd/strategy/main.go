@@ -4,11 +4,12 @@ import (
 	"log"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
+
+	"trading-system/constants"
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
-	"trading-system/constants"
-
-	"github.com/google/uuid"
 )
 
 func main() {
@@ -23,18 +24,15 @@ func main() {
 		log.Fatal(err)
 	}
 	defer ch.Close()
-	
 
-	messages, err := rabbit.ConsumeWithQoS(ch,"strategy.market-data",50)
+	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueStrategyMarketData, 50)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	log.Println("Strategy service started")
-	log.Println("Waiting for market data...")
+	log.Println("Strategy service started. Waiting for market data...")
 
 	for message := range messages {
-
 		env, err := events.Unwrap(message.Body)
 		if err != nil {
 			log.Printf("Failed to unwrap envelope: %v", err)
@@ -43,49 +41,40 @@ func main() {
 		}
 
 		var tick events.MarketTick
-
 		if err := env.Unpack(&tick); err != nil {
 			log.Printf("Failed to unpack MarketTick: %v", err)
-			
 			_ = message.Nack(false, false)
 			continue
 		}
 
-		log.Printf("[Trace: %s] Received %s: price=%.2f volume=%.4f",env.TraceID, tick.Symbol, tick.Price, tick.Volume)
+		log.Printf("[Trace: %s] Received %s: price=%s volume=%s",
+			env.TraceID, tick.Symbol, tick.Price.StringFixed(2), tick.Volume.StringFixed(4))
 
-
-
-		
-				// Temporary strategy:
-		// generate a BUY signal for every tick.
+		// Fixed quantity per intent
 		intent := events.OrderIntent{
 			ID:       uuid.NewString(),
 			SignalID: uuid.NewString(),
 			Symbol:   tick.Symbol,
 			Side:     "BUY",
-			Quantity: 0.01,
+			Quantity: decimal.RequireFromString("0.01"),
 			Price:    tick.Price,
 			Time:     time.Now().UnixMilli(),
 		}
 
 		body, err := events.Wrap(events.EventTypeOrderIntent, env.TraceID, intent)
-
 		if err != nil {
-			log.Printf("Failed to wrp order intent: %v", err)
-
+			log.Printf("Failed to wrap order intent: %v", err)
 			_ = message.Nack(false, false)
 			continue
-
 		}
 
 		if err := rabbit.Publish(
 			ch,
-			constants.ExchangeOrders, 
-			constants.RoutingKeyOrderIntent+intent.Symbol, 
+			constants.ExchangeOrders,
+			constants.RoutingKeyOrderIntent+intent.Symbol,
 			body,
 		); err != nil {
 			log.Printf("Failed to publish intent: %v", err)
-
 			// Requeue because publishing failed.
 			if err := message.Nack(false, true); err != nil {
 				log.Printf("Failed to nack message: %v", err)
@@ -94,9 +83,9 @@ func main() {
 			continue
 		}
 
-		log.Printf("[Trace: %s] Generated order intent: %s %s %.4f @ %.2f",env.TraceID, intent.Side, intent.Symbol, intent.Quantity, intent.Price)
+		log.Printf("[Trace: %s] Generated order intent: %s %s %s @ %s",
+			env.TraceID, intent.Side, intent.Symbol, intent.Quantity.StringFixed(4), intent.Price.StringFixed(2))
 
 		_ = message.Ack(false)
-
 	}
 }

@@ -5,6 +5,9 @@ import (
 	"math/rand"
 	"time"
 
+	"github.com/shopspring/decimal"
+
+	"trading-system/constants"
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
 )
@@ -24,18 +27,19 @@ func main() {
 
 	log.Println("Market data stream started (publishing tick every 1s)...")
 
-	basePrice := 65000.0
+	basePrice := decimal.NewFromFloat(65000.0)
+	fixedVolume := decimal.RequireFromString("0.25")
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
 	for range ticker.C {
-		delta := (rand.Float64() - 0.5) * 20
-		price := basePrice + delta
+		delta := decimal.NewFromFloat((rand.Float64() - 0.5) * 20)
+		price := basePrice.Add(delta).Round(2)
 
 		tick := events.MarketTick{
 			Symbol: "BTCUSDT",
 			Price:  price,
-			Volume: 0.25,
+			Volume: fixedVolume,
 			Time:   time.Now().UnixMilli(),
 		}
 
@@ -45,12 +49,12 @@ func main() {
 			continue
 		}
 
-		err = rabbit.Publish(ch, "market", "tick."+tick.Symbol, body)
+		err = rabbit.Publish(ch, constants.ExchangeMarket, "tick."+tick.Symbol, body)
 		if err != nil {
 			log.Printf("Failed to publish tick: %v", err)
 			continue
 		}
 
-		log.Printf("Published tick: %s price=%.2f volume=%.4f", tick.Symbol, tick.Price, tick.Volume)
+		log.Printf("Published tick: %s price=%s volume=%s", tick.Symbol, tick.Price.StringFixed(2), tick.Volume.StringFixed(4))
 	}
 }

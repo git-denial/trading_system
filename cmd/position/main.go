@@ -2,94 +2,94 @@ package main
 
 import (
 	"log"
-	"math"
 	"time"
+
+	"github.com/shopspring/decimal"
 
 	"trading-system/constants"
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
 )
 
-const Epsilon = 1e-9
-
 type Position struct {
-	Quantity    float64 // > 0: Long, < 0: Short, 0: Flat
-	Average     float64 // Cost basis per unit
-	RealizedPnL float64 // Cumulative realized PnL
+	Quantity    decimal.Decimal // > 0: Long, < 0: Short, 0: Flat
+	Average     decimal.Decimal // Cost basis per unit
+	RealizedPnL decimal.Decimal // Cumulative realized PnL
 }
 
 // ApplyFill updates position inventory, cost basis, and calculates realized PnL.
-func (pos *Position) ApplyFill(side string, qty, price float64) (pnl float64) {
-	if qty <= 0 || price <= 0 {
-		return 0
+func (pos *Position) ApplyFill(side string, qty, price decimal.Decimal) (pnl decimal.Decimal) {
+	if qty.LessThanOrEqual(decimal.Zero) || price.LessThanOrEqual(decimal.Zero) {
+		return decimal.Zero
 	}
 
 	signedQty := qty
 	if side == "SELL" {
-		signedQty = -qty
+		signedQty = qty.Neg()
 	}
 
 	// 1. FLAT: Opening a brand new position
-	if math.Abs(pos.Quantity) < Epsilon {
+	if pos.Quantity.IsZero() {
 		pos.Quantity = signedQty
 		pos.Average = price
-		return 0
+		return decimal.Zero
 	}
 
 	// 2. INCREASING: Long + BUY or Short + SELL
-	isIncreasing := (pos.Quantity > 0 && side == "BUY") || (pos.Quantity < 0 && side == "SELL")
+	isIncreasing := (pos.Quantity.GreaterThan(decimal.Zero) && side == "BUY") ||
+		(pos.Quantity.LessThan(decimal.Zero) && side == "SELL")
 	if isIncreasing {
-		currentAbs := math.Abs(pos.Quantity)
-		totalCost := (currentAbs * pos.Average) + (qty * price)
-		pos.Quantity += signedQty
-		pos.Average = totalCost / math.Abs(pos.Quantity)
-		return 0
+		currentAbs := pos.Quantity.Abs()
+		totalCost := currentAbs.Mul(pos.Average).Add(qty.Mul(price))
+		pos.Quantity = pos.Quantity.Add(signedQty)
+		pos.Average = totalCost.Div(pos.Quantity.Abs())
+		return decimal.Zero
 	}
 
 	// 3. DECREASING / CLOSING / FLIPPING
-	currentAbs := math.Abs(pos.Quantity)
+	currentAbs := pos.Quantity.Abs()
 
 	// Case 3A: Partial reduction (inventory remaining in same direction)
-	if qty < currentAbs-Epsilon {
-		if pos.Quantity > 0 { // Closing Long
-			pnl = qty * (price - pos.Average)
+	if qty.LessThan(currentAbs) {
+		if pos.Quantity.GreaterThan(decimal.Zero) { // Closing Long
+			pnl = qty.Mul(price.Sub(pos.Average))
 		} else { // Covering Short
-			pnl = qty * (pos.Average - price)
+			pnl = qty.Mul(pos.Average.Sub(price))
 		}
-		pos.Quantity += signedQty
-		pos.RealizedPnL += pnl
+		pos.Quantity = pos.Quantity.Add(signedQty)
+		pos.RealizedPnL = pos.RealizedPnL.Add(pnl)
 		// NOTE: Average entry price of remaining inventory remains UNCHANGED
 		return pnl
 	}
 
 	// Case 3B: Exact complete close (position becomes flat)
-	if math.Abs(qty-currentAbs) <= Epsilon {
-		if pos.Quantity > 0 {
-			pnl = currentAbs * (price - pos.Average)
+	if qty.Equal(currentAbs) {
+		if pos.Quantity.GreaterThan(decimal.Zero) {
+			pnl = currentAbs.Mul(price.Sub(pos.Average))
 		} else {
-			pnl = currentAbs * (pos.Average - price)
+			pnl = currentAbs.Mul(pos.Average.Sub(price))
 		}
-		pos.Quantity = 0
-		pos.Average = 0
-		pos.RealizedPnL += pnl
+		pos.Quantity = decimal.Zero
+		pos.Average = decimal.Zero
+		pos.RealizedPnL = pos.RealizedPnL.Add(pnl)
 		return pnl
 	}
 
 	// Case 3C: Position Flip (e.g., Long 1.0 -> SELL 2.5 -> Short 1.5)
 	// First: Close existing inventory
-	if pos.Quantity > 0 {
-		pnl = currentAbs * (price - pos.Average)
+	if pos.Quantity.GreaterThan(decimal.Zero) {
+		pnl = currentAbs.Mul(price.Sub(pos.Average))
 	} else {
-		pnl = currentAbs * (pos.Average - price)
+		pnl = currentAbs.Mul(pos.Average.Sub(price))
 	}
-	pos.RealizedPnL += pnl
+	pos.RealizedPnL = pos.RealizedPnL.Add(pnl)
 
 	// Second: Open new opposite position with remainder
-	remainderQty := qty - currentAbs
+	remainderQty := qty.Sub(currentAbs)
 	if side == "BUY" {
 		pos.Quantity = remainderQty
 	} else {
-		pos.Quantity = -remainderQty
+		pos.Quantity = remainderQty.Neg()
 	}
 	pos.Average = price // New position cost basis is this fill's price
 
@@ -135,7 +135,11 @@ func main() {
 
 		pos, exists := positions[fill.Symbol]
 		if !exists {
-			pos = &Position{}
+			pos = &Position{
+				Quantity:    decimal.Zero,
+				Average:     decimal.Zero,
+				RealizedPnL: decimal.Zero,
+			}
 			positions[fill.Symbol] = pos
 		}
 
@@ -170,9 +174,11 @@ func main() {
 			continue
 		}
 
-		log.Printf("[Trace: %s] Fill [%s %s %.4f @ %.2f] -> Position: %.4f @ %.2f | Fill PnL: $%.2f | Total Realized: $%.2f",
-			env.TraceID, fill.Symbol, fill.Side, fill.Quantity, fill.Price,
-			pos.Quantity, pos.Average, fillPnL, pos.RealizedPnL)
+		log.Printf("[Trace: %s] Fill [%s %s %s @ %s] -> Position: %s @ %s | Fill PnL: $%s | Total Realized: $%s",
+			env.TraceID, fill.Symbol, fill.Side,
+			fill.Quantity.StringFixed(4), fill.Price.StringFixed(2),
+			pos.Quantity.StringFixed(4), pos.Average.StringFixed(2),
+			fillPnL.StringFixed(2), pos.RealizedPnL.StringFixed(2))
 
 		_ = message.Ack(false)
 	}

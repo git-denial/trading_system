@@ -32,7 +32,6 @@ func main() {
 	log.Println("Execution engine started. Waiting for approved orders...")
 
 	for message := range messages {
-		// 1. Unwrap envelope
 		env, err := events.Unwrap(message.Body)
 		if err != nil {
 			log.Printf("Failed to unwrap envelope: %v", err)
@@ -40,7 +39,6 @@ func main() {
 			continue
 		}
 
-		// 2. Unpack OrderCreated
 		var order events.OrderCreated
 		if err := env.Unpack(&order); err != nil {
 			log.Printf("Failed to unpack OrderCreated: %v", err)
@@ -50,7 +48,7 @@ func main() {
 
 		executionID := uuid.NewString()
 
-		// 3. Publish OrderSubmitted (with TraceID)
+		// 1. Publish OrderSubmitted
 		submitted := events.OrderSubmitted{
 			OrderID:     order.OrderID,
 			ExecutionID: executionID,
@@ -65,10 +63,10 @@ func main() {
 			submittedBody,
 		)
 
-		// Simulate exchange latency
+		// Simulate matching engine latency
 		time.Sleep(10 * time.Millisecond)
 
-		// 4. Publish OrderFilled (with TraceID)
+		// 2. Publish OrderFilled
 		filled := events.OrderFilled{
 			OrderID:     order.OrderID,
 			ExecutionID: executionID,
@@ -98,8 +96,8 @@ func main() {
 			continue
 		}
 
-		log.Printf("[Trace: %s] EXECUTION COMPLETE: [%s] %s %.4f @ %.2f",
-			env.TraceID, filled.OrderID, filled.Side, filled.Quantity, filled.Price)
+		log.Printf("[Trace: %s] EXECUTION COMPLETE: [%s] %s %s @ %s",
+			env.TraceID, filled.OrderID, filled.Side, filled.Quantity.StringFixed(4), filled.Price.StringFixed(2))
 
 		_ = message.Ack(false)
 	}
