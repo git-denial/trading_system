@@ -162,6 +162,12 @@ func main() {
 			continue
 		}
 
+                log.Printf("[Trace: %s] Fill [%s %s %s @ %s] -> Position: %s @ %s | Fill PnL: $%s | Total Realized: $%s",
+                        env.TraceID, fill.Symbol, fill.Side,
+                        fill.Quantity.StringFixed(4), fill.Price.StringFixed(2),
+                        pos.Quantity.StringFixed(4), pos.Average.StringFixed(2),
+                        fillPnL.StringFixed(2), pos.RealizedPnL.StringFixed(2))
+
 		err = rabbit.PublishPersistent(
 			ch,
 			constants.ExchangePositions,
@@ -174,11 +180,6 @@ func main() {
 			continue
 		}
 
-		log.Printf("[Trace: %s] Fill [%s %s %s @ %s] -> Position: %s @ %s | Fill PnL: $%s | Total Realized: $%s",
-			env.TraceID, fill.Symbol, fill.Side,
-			fill.Quantity.StringFixed(4), fill.Price.StringFixed(2),
-			pos.Quantity.StringFixed(4), pos.Average.StringFixed(2),
-			fillPnL.StringFixed(2), pos.RealizedPnL.StringFixed(2))
 
 		_ = message.Ack(false)
 	}

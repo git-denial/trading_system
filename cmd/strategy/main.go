@@ -47,8 +47,7 @@ func main() {
 			continue
 		}
 
-		log.Printf("[Trace: %s] Received %s: price=%s volume=%s",
-			env.TraceID, tick.Symbol, tick.Price.StringFixed(2), tick.Volume.StringFixed(4))
+		log.Printf("[Trace: %s] Received %s: price=%s volume=%s",env.TraceID, tick.Symbol, tick.Price.StringFixed(2), tick.Volume.StringFixed(4))
 
 		// Fixed quantity per intent
 		intent := events.OrderIntent{
@@ -68,6 +67,8 @@ func main() {
 			continue
 		}
 
+		log.Printf("[Trace: %s] Generated order intent: %s %s %s @ %s", env.TraceID, intent.Side, intent.Symbol, intent.Quantity.StringFixed(4), intent.Price.StringFixed(2))
+
 		if err := rabbit.Publish(
 			ch,
 			constants.ExchangeOrders,
@@ -82,9 +83,6 @@ func main() {
 
 			continue
 		}
-
-		log.Printf("[Trace: %s] Generated order intent: %s %s %s @ %s",
-			env.TraceID, intent.Side, intent.Symbol, intent.Quantity.StringFixed(4), intent.Price.StringFixed(2))
 
 		_ = message.Ack(false)
 	}

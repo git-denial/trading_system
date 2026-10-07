@@ -84,6 +84,8 @@ func main() {
 			continue
 		}
 
+                log.Printf("[Trace: %s] EXECUTION COMPLETE: [%s] %s %s @ %s", env.TraceID, filled.OrderID, filled.Side, filled.Quantity.StringFixed(4), filled.Price.StringFixed(2))
+
 		err = rabbit.PublishPersistent(
 			ch,
 			constants.ExchangeFills,
@@ -95,9 +97,6 @@ func main() {
 			_ = message.Nack(false, true)
 			continue
 		}
-
-		log.Printf("[Trace: %s] EXECUTION COMPLETE: [%s] %s %s @ %s",
-			env.TraceID, filled.OrderID, filled.Side, filled.Quantity.StringFixed(4), filled.Price.StringFixed(2))
 
 		_ = message.Ack(false)
 	}

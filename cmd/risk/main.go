@@ -112,6 +112,18 @@ func (s *AccountState) Release(orderID string) {
 	delete(s.inFlightOrders, orderID)
 }
 
+func (s *AccountState) OnOrderFilled(filled events.OrderFilled){
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.inFlightOrders, filled.OrderID)
+
+	if filled.Side == "BUY" {
+           s.positions[filled.Symbol] = s.positions[filled.Symbol].Add(filled.Quantity)
+	} else if filled.Side == "SELL" {
+           s.positions[filled.Symbol] = s.positions[filled.Symbol].Sub(filled.Quantity)
+	}
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -128,11 +140,6 @@ func main() {
 	}
 	defer orderCh.Close()
 
-	posCh, err := rabbit.Channel()
-	if err != nil {
-		log.Fatalf("Failed to open position channel: %v", err)
-	}
-	defer posCh.Close()
 
 	lifecycleCh, err := rabbit.Channel()
 	if err != nil {
@@ -143,28 +150,22 @@ func main() {
 	state := NewAccountState()
 	var wg sync.WaitGroup
 
-	// WORKER 1: Position Updates
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		runPositionWorker(ctx, rabbit, posCh, state)
-	}()
  
-	// WORKER 2: Order Intent Evaluator
+	// WORKER 1: Order Intent Evaluator
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		runIntentWorker(ctx, rabbit, orderCh, state)
 	}()
  
-	// WORKER 3: Order Lifecycle Tracker (Submitted & Filled)
+	// WORKER 2: Order Lifecycle Tracker (Submitted & Filled)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		runOrderLifecycleWorker(ctx, rabbit, lifecycleCh, state)
 	}()
  
-	log.Println("Risk engine started with 3 workers. Press Ctrl+C to stop.")
+	log.Println("Risk engine started with 2 workers. Press Ctrl+C to stop.")
  
 	<-ctx.Done()
 	log.Println("Shutdown signal received. Waiting for workers to finish...")
@@ -174,45 +175,6 @@ func main() {
 
 }
 
-func runPositionWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState) {
-	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskPositions, 50)
-	if err != nil {
-		log.Printf("Position worker error: %v", err)
-		return
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case msg, ok := <-messages:
-			if !ok {
-				return
-			}
-
-			env, err := events.Unwrap(msg.Body)
-			if err != nil {
-				_ = msg.Nack(false, false)
-				continue
-			}
-
-			var posUpdate events.PositionUpdated
-			if err := env.Unpack(&posUpdate); err != nil {
-				_ = msg.Nack(false, false)
-				continue
-			}
-
-			state.mu.Lock()
-			state.positions[posUpdate.Symbol] = posUpdate.Quantity
-			state.mu.Unlock()
-
-			log.Printf("[Trace: %s] [Risk-Position] Settled inventory %s = %s",
-				env.TraceID, posUpdate.Symbol, posUpdate.Quantity.StringFixed(4))
-
-			_ = msg.Ack(false)
-		}
-	}
-}
 
 func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState) {
 	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskIntents, 10)
@@ -243,8 +205,7 @@ func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.C
 			}
 
 			notional := intent.Price.Mul(intent.Quantity)
-			if intent.Quantity.LessThanOrEqual(decimal.Zero) || intent.Price.LessThanOrEqual(decimal.Zero) ||
-				intent.Quantity.GreaterThan(MaxOrderQuantity) || notional.GreaterThan(MaxNotionalValue) {
+			if intent.Quantity.LessThanOrEqual(decimal.Zero) || intent.Price.LessThanOrEqual(decimal.Zero) || intent.Quantity.GreaterThan(MaxOrderQuantity) || notional.GreaterThan(MaxNotionalValue) {
 				log.Printf("[Trace: %s] [Risk-Intent] REJECTED (Sanity check failed): [%s]", env.TraceID, intent.ID)
 				_ = msg.Ack(false)
 				continue
@@ -252,8 +213,7 @@ func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.C
 
 			projected := state.ProjectedPosition(intent.Symbol, intent.Side, intent.Quantity)
 			if projected.Abs().GreaterThan(MaxPositionQuantity) {
-				log.Printf("[Trace: %s] [Risk-Intent] REJECTED: Projected pos %s breaches limit %s",
-					env.TraceID, projected.StringFixed(4), MaxPositionQuantity.StringFixed(4))
+				log.Printf("[Trace: %s] [Risk-Intent] REJECTED: Projected pos %s breaches limit %s",env.TraceID, projected.StringFixed(4), MaxPositionQuantity.StringFixed(4))
 				_ = msg.Ack(false)
 				continue
 			}
@@ -277,6 +237,8 @@ func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.C
 				continue
 			}
 
+                        log.Printf("[Trace: %s] [Risk-Intent] APPROVED & RESERVED: Order [%s] for intent [%s]", env.TraceID, order.OrderID, intent.ID)
+
 			err = rabbit.PublishPersistent(
 				ch,
 				constants.ExchangeOrders,
@@ -290,8 +252,6 @@ func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.C
 				continue
 			}
 
-			log.Printf("[Trace: %s] [Risk-Intent] APPROVED & RESERVED: Order [%s] for intent [%s]",
-				env.TraceID, order.OrderID, intent.ID)
 
 			_ = msg.Ack(false)
 		}
@@ -325,16 +285,16 @@ func runOrderLifecycleWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch
 				var submitted events.OrderSubmitted
 				if err := env.Unpack(&submitted); err == nil {
 					state.MarkSubmitted(submitted.OrderID, submitted.ExecutionID)
-					log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] confirmed SUBMITTED at exchange (ExecID: %s)",
-						env.TraceID, submitted.OrderID, submitted.ExecutionID)
+					log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] confirmed SUBMITTED at exchange (ExecID: %s)",env.TraceID, submitted.OrderID, submitted.ExecutionID)
 				}
 
 			case events.EventTypeOrderFilled:
 				var filled events.OrderFilled
 				if err := env.Unpack(&filled); err == nil {
-					state.Release(filled.OrderID)
-					log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] FILLED. Released in-flight reservation.",
-						env.TraceID, filled.OrderID)
+
+					state.OnOrderFilled(filled)
+
+					log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] FILLED. Released in-flight reservation.",env.TraceID, filled.OrderID)
 				}
 			}
 

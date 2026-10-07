@@ -22,5 +22,4 @@ const (
 	QueueRiskOrderLifecycle = "risk.orders"
 	QueueExecutionOrders    = "execution.orders"
 	QueuePositionFills      = "position.fills"
-	QueueRiskPositions      = "risk.positions"
 )
