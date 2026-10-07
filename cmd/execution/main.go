@@ -55,14 +55,27 @@ func main() {
 			Symbol:      order.Symbol,
 			Time:        time.Now().UnixMilli(),
 		}
-		submittedBody, _ := events.Wrap(events.EventTypeOrderSubmitted, env.TraceID, submitted)
-		_ = rabbit.PublishPersistent(
+		submittedBody, err := events.Wrap(events.EventTypeOrderSubmitted, env.TraceID, submitted)
+
+		if err != nil {
+			log.Printf("[Trace: %s] Failed to wrap OrderSubmitted: %v", env.TraceID, err)
+			_ = message.Nack(false, false)
+			continue
+		}
+
+		err = rabbit.PublishPersistent(
 			ch,
 			constants.ExchangeOrders,
 			constants.RoutingKeyOrderSubmitted+order.Symbol,
 			submittedBody,
 		)
 
+
+		if err != nil {
+			log.Printf("[Trace: %s] Failed to publish OrderSubmitted: %v", env.TraceID, err)
+			_ = message.Nack(false, true)
+			continue
+		}
 		// Simulate matching engine latency
 		time.Sleep(10 * time.Millisecond)
 
@@ -79,7 +92,7 @@ func main() {
 
 		fillBody, err := events.Wrap(events.EventTypeOrderFilled, env.TraceID, filled)
 		if err != nil {
-			log.Printf("Failed to wrap OrderFilled: %v", err)
+			log.Printf("[Trace: %s] Failed to wrap OrderFilled: %v", env.TraceID, err)
 			_ = message.Nack(false, false)
 			continue
 		}
@@ -93,7 +106,7 @@ func main() {
 			fillBody,
 		)
 		if err != nil {
-			log.Printf("Failed to publish fill: %v", err)
+			log.Printf("[Trace: %s] Failed to publish fill: %v", env.TraceID, err)
 			_ = message.Nack(false, true)
 			continue
 		}
