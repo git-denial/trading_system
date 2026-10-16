@@ -3,6 +3,7 @@ package main
 import (
 	"log"
 	"time"
+	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
@@ -10,6 +11,7 @@ import (
 	"trading-system/constants"
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
+	"trading-system/pkg/dedup"
 )
 
 func main() {
@@ -30,6 +32,7 @@ func main() {
 		log.Fatal(err)
 	}
 
+	deduplicator := dedup.New(3*time.Minute, 10000)
 	log.Println("Strategy service started. Waiting for market data...")
 
 	for message := range messages {
@@ -44,6 +47,14 @@ func main() {
 		if err := env.Unpack(&tick); err != nil {
 			log.Printf("Failed to unpack MarketTick: %v", err)
 			_ = message.Nack(false, false)
+			continue
+		}
+		
+		// IDEMPOTENCY CHECK: Dedup repeated ticks
+		tickKey := fmt.Sprintf("%s:%d", tick.Symbol, tick.Time)
+		if deduplicator.Check(tickKey) {
+			log.Printf("[Trace: %s] Duplicate tick detected for [%s]. Skipping.", env.TraceID, tickKey)
+			_ = message.Ack(false)
 			continue
 		}
 
@@ -83,7 +94,8 @@ func main() {
 
 			continue
 		}
-
+		
+		deduplicator.Set(tickKey)
 		_ = message.Ack(false)
 	}
 }

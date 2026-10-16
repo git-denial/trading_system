@@ -9,6 +9,7 @@ import (
 	"trading-system/constants"
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
+	"trading-system/pkg/dedup"
 )
 
 type Position struct {
@@ -114,6 +115,7 @@ func main() {
 		log.Fatalf("Failed to consume position fills: %v", err)
 	}
 
+	deduplicator := dedup.New(15*time.Minute, 50000)
 	log.Println("Position tracker started. Waiting for order fills...")
 
 	positions := make(map[string]*Position)
@@ -133,7 +135,16 @@ func main() {
 			continue
 		}
 
-		pos, exists := positions[fill.Symbol]
+		// IDEMPOTENCY CHECK: Ensure fill is applied only once
+		if deduplicator.Check(fill.ExecutionID) {
+			log.Printf("[Trace: %s] Duplicate OrderFilled detected for ExecutionID [%s]. Skipping.", env.TraceID, fill.ExecutionID)
+			_ = message.Ack(false)
+			continue
+		}
+		
+		pos,exists := positions[fill.Symbol]
+
+
 		if !exists {
 			pos = &Position{
 				Quantity:    decimal.Zero,
@@ -143,15 +154,17 @@ func main() {
 			positions[fill.Symbol] = pos
 		}
 
-		// Apply the fill mathematically
-		fillPnL := pos.ApplyFill(fill.Side, fill.Quantity, fill.Price)
+        candidate := *pos 
+               
+        fillPnL := candidate.ApplyFill(fill.Side, fill.Quantity, fill.Price)
+
 
 		// Publish updated position
 		update := events.PositionUpdated{
 			Symbol:      fill.Symbol,
-			Quantity:    pos.Quantity,
-			Average:     pos.Average,
-			RealizedPnL: pos.RealizedPnL,
+			Quantity:    candidate.Quantity,
+			Average:     candidate.Average,
+			RealizedPnL: candidate.RealizedPnL,
 			Time:        time.Now().UnixMilli(),
 		}
 
@@ -165,8 +178,8 @@ func main() {
                 log.Printf("[Trace: %s] Fill [%s %s %s @ %s] -> Position: %s @ %s | Fill PnL: $%s | Total Realized: $%s",
                         env.TraceID, fill.Symbol, fill.Side,
                         fill.Quantity.StringFixed(4), fill.Price.StringFixed(2),
-                        pos.Quantity.StringFixed(4), pos.Average.StringFixed(2),
-                        fillPnL.StringFixed(2), pos.RealizedPnL.StringFixed(2))
+                        candidate.Quantity.StringFixed(4), candidate.Average.StringFixed(2),
+                        fillPnL.StringFixed(2), candidate.RealizedPnL.StringFixed(2))
 
 		err = rabbit.PublishPersistent(
 			ch,
@@ -181,6 +194,8 @@ func main() {
 		}
 
 
+		positions[fill.Symbol] = &candidate
+		deduplicator.Set(fill.ExecutionID)
 		_ = message.Ack(false)
 	}
 }

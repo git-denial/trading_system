@@ -16,6 +16,7 @@ import (
 	"trading-system/constants"
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
+	"trading-system/pkg/dedup"
 )
 
 var (
@@ -150,19 +151,22 @@ func main() {
 	state := NewAccountState()
 	var wg sync.WaitGroup
 
+	intentDedup := dedup.New(15*time.Minute, 50000)
+	lifecycleDedup := dedup.New(15*time.Minute, 50000)
+
  
 	// WORKER 1: Order Intent Evaluator
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		runIntentWorker(ctx, rabbit, orderCh, state)
+		runIntentWorker(ctx, rabbit, orderCh, state, intentDedup)
 	}()
  
 	// WORKER 2: Order Lifecycle Tracker (Submitted & Filled)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		runOrderLifecycleWorker(ctx, rabbit, lifecycleCh, state)
+		runOrderLifecycleWorker(ctx, rabbit, lifecycleCh, state, lifecycleDedup)
 	}()
  
 	log.Println("Risk engine started with 2 workers. Press Ctrl+C to stop.")
@@ -176,7 +180,7 @@ func main() {
 }
 
 
-func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState) {
+func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState, deduplicator *dedup.Cache) {
 	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskIntents, 10)
 	if err != nil {
 		log.Printf("Intent worker error: %v", err)
@@ -201,6 +205,13 @@ func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.C
 			var intent events.OrderIntent
 			if err := env.Unpack(&intent); err != nil {
 				_ = msg.Nack(false, false)
+				continue
+			}
+
+			// IDEMPOTENCY CHECK: Ignore duplicate intent evaluation
+			if deduplicator.Check(intent.ID) {
+				log.Printf("[Trace: %s] Duplicate OrderIntent detected [%s]. Skipping.", env.TraceID, intent.ID)
+				_ = msg.Ack(false)
 				continue
 			}
 
@@ -253,12 +264,13 @@ func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.C
 			}
 
 
+			deduplicator.Set(intent.ID)
 			_ = msg.Ack(false)
 		}
 	}
 }
 
-func runOrderLifecycleWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState) {
+func runOrderLifecycleWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState, deduplicator *dedup.Cache) {
 	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskOrderLifecycle, 50)
 	if err != nil {
 		log.Printf("Lifecycle worker error: %v", err)
@@ -280,6 +292,7 @@ func runOrderLifecycleWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch
 				continue
 			}
 
+
 			switch env.EventType {
 			case events.EventTypeOrderSubmitted:
 				var submitted events.OrderSubmitted
@@ -292,13 +305,23 @@ func runOrderLifecycleWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch
 				var filled events.OrderFilled
 				if err := env.Unpack(&filled); err == nil {
 
-					state.OnOrderFilled(filled)
+					// IDEMPOTENCY CHECK: Skip duplicate fills
+					if deduplicator.Check(filled.ExecutionID) {
+						log.Printf("[Trace: %s] [Risk-Lifecycle] Duplicate OrderFilled detected for ExecutionID [%s]. Skipping.", env.TraceID, filled.ExecutionID)
+						_ = msg.Ack(false)
+						continue
+					}
 
+					state.OnOrderFilled(filled)
+					
 					log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] FILLED. Released in-flight reservation.",env.TraceID, filled.OrderID)
+					
+					deduplicator.Set(filled.ExecutionID)
 				}
 			}
 
 			_ = msg.Ack(false)
+			
 		}
 	}
 }

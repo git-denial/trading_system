@@ -9,6 +9,7 @@ import (
 	"trading-system/constants"
 	"trading-system/internal/messaging"
 	"trading-system/pkg/events"
+	"trading-system/pkg/dedup"
 )
 
 func main() {
@@ -29,6 +30,7 @@ func main() {
 		log.Fatalf("Failed to consume execution orders: %v", err)
 	}
 
+	deduplicator := dedup.New(15*time.Minute, 50000)
 	log.Println("Execution engine started. Waiting for approved orders...")
 
 	for message := range messages {
@@ -46,7 +48,13 @@ func main() {
 			continue
 		}
 
-		executionID := uuid.NewString()
+		if deduplicator.Check(order.OrderID) {
+			log.Printf("[Trace: %s] Duplicate OrderCreated detected for OrderID [%s]. Skipping execution.", env.TraceID, order.OrderID)
+			_ = message.Ack(false)
+			continue
+		}
+
+		executionID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("execution:"+order.OrderID)).String()
 
 		// 1. Publish OrderSubmitted
 		submitted := events.OrderSubmitted{
@@ -111,6 +119,7 @@ func main() {
 			continue
 		}
 
+		deduplicator.Set(order.OrderID)
 		_ = message.Ack(false)
 	}
 }
