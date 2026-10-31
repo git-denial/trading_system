@@ -20,3 +20,9 @@ go.work.sum
 
 # OS
 .DS_Store
+
+# SQLite artifacts
+data/
+*.db
+*.db-wal
+*.db-shm

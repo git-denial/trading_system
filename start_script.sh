@@ -1,35 +1,90 @@
 #!/usr/bin/env bash
+# start_script.sh — build EVERYTHING first, then start all services at once.
+#
+# Why: on the first run (or after `go clean -cache` / a Go upgrade / pulling
+# new code), services that import internal/storage must compile
+# modernc.org/sqlite (~50MB of generated Go) and used to come up tens of
+# seconds after market-data/strategy/execution, which were already
+# publishing. Fix: pay the whole compile cost in ONE blocking step before
+# any service starts. Prebuilt binaries then launch instantly, every time.
+#
+# No sudo anywhere: binaries go to ./bin, state to ./data.
+set -euo pipefail
 
-# 1. Provision RabbitMQ exchanges, queues, and bindings
-echo "1. Provisioning topology..."
-go run ./cmd/setup/main.go
+# Repo root — DB paths are relative ("data/position.db"), so this makes the
+# script safe to invoke from any directory.
+cd "$(dirname "$0")"
 
-# 2. Start consumers in background
-echo "2. Starting consumers..."
-go run ./cmd/position/main.go &
-PID_POSITION=$!
+echo "==> [1/3] Compiling all services (blocking; slow only on first run)..."
+go build -o bin/ ./cmd/...
+echo "    binaries in ./bin/"
 
-go run ./cmd/execution/main.go &
-PID_EXECUTION=$!
+echo "==> [2/3] Provisioning RabbitMQ topology (idempotent, run before consumers)..."
+./bin/setup
 
-go run ./cmd/risk/main.go &
-PID_RISK=$!
+echo "==> [3/3] Starting services..."
+PIDS=()
 
-go run ./cmd/strategy/main.go &
-PID_STRATEGY=$!
-
-# Trap signals to ensure background processes are killed on exit
 cleanup() {
-    echo "Shutting down services..."
-    kill "$PID_POSITION" "$PID_EXECUTION" "$PID_RISK" "$PID_STRATEGY" 2>/dev/null
-    exit 0
+    echo ""
+    echo "==> Stopping ${#PIDS[@]} service(s)..."
+    kill "${PIDS[@]}" 2>/dev/null || true
+    wait "${PIDS[@]}" 2>/dev/null || true
+    echo "==> All stopped."
 }
-trap cleanup SIGINT SIGTERM EXIT
+trap cleanup EXIT INT TERM
 
-# 3. Allow consumers to connect and establish channels
-echo "Waiting for consumers to bind..."
-sleep 2
+./bin/market-data & PIDS+=($!)
+./bin/strategy     & PIDS+=($!)
+./bin/risk         & PIDS+=($!)
+./bin/execution    & PIDS+=($!)
+./bin/position     & PIDS+=($!)
 
-# 4. Start market data generator (foreground)
-echo "3. Starting market data feed..."
-go run ./cmd/market-data/main.go
+echo "==> All services running (logs above, Ctrl+C to stop)."
+echo "    Persistent state: data/position.db, data/risk.db"
+wait
+#!/usr/bin/env bash
+# start_script.sh — build EVERYTHING first, then start all services at once.
+#
+# Why: on the first run (or after `go clean -cache` / a Go upgrade / pulling
+# new code), services that import internal/storage must compile
+# modernc.org/sqlite (~50MB of generated Go) and used to come up tens of
+# seconds after market-data/strategy/execution, which were already
+# publishing. Fix: pay the whole compile cost in ONE blocking step before
+# any service starts. Prebuilt binaries then launch instantly, every time.
+#
+# No sudo anywhere: binaries go to ./bin, state to ./data.
+set -euo pipefail
+
+# Repo root — DB paths are relative ("data/position.db"), so this makes the
+# script safe to invoke from any directory.
+cd "$(dirname "$0")"
+
+echo "==> [1/3] Compiling all services (blocking; slow only on first run)..."
+go build -o bin/ ./cmd/...
+echo "    binaries in ./bin/"
+
+echo "==> [2/3] Provisioning RabbitMQ topology (idempotent, run before consumers)..."
+./bin/setup
+
+echo "==> [3/3] Starting services..."
+PIDS=()
+
+cleanup() {
+    echo ""
+    echo "==> Stopping ${#PIDS[@]} service(s)..."
+    kill "${PIDS[@]}" 2>/dev/null || true
+    wait "${PIDS[@]}" 2>/dev/null || true
+    echo "==> All stopped."
+}
+trap cleanup EXIT INT TERM
+
+./bin/market-data & PIDS+=($!)
+./bin/strategy     & PIDS+=($!)
+./bin/risk         & PIDS+=($!)
+./bin/execution    & PIDS+=($!)
+./bin/position     & PIDS+=($!)
+
+echo "==> All services running (logs above, Ctrl+C to stop)."
+echo "    Persistent state: data/position.db, data/risk.db"
+wait

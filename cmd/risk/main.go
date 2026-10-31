@@ -15,8 +15,8 @@ import (
 
 	"trading-system/constants"
 	"trading-system/internal/messaging"
+	"trading-system/internal/storage"
 	"trading-system/pkg/events"
-	"trading-system/pkg/dedup"
 )
 
 var (
@@ -25,109 +25,34 @@ var (
 	MaxPositionQuantity = decimal.RequireFromString("0.2")
 )
 
-type OrderStatus string
-
+// Reservation reaping policy. RESERVED orders that never reach SUBMITTED
+// within reservedMaxAge are presumed lost upstream (publish failed,
+// execution down); SUBMITTED orders that never fill within submittedMaxAge
+// are presumed dead in flight. Both windows are far above the normal
+// millisecond-scale lifecycle.
 const (
-	StatusReserved  OrderStatus = "RESERVED"
-	StatusSubmitted OrderStatus = "SUBMITTED"
+	reapInterval    = 10 * time.Second
+	reservedMaxAge  = 30 * time.Second
+	submittedMaxAge = 5 * time.Minute
 )
-
-type InFlightOrder struct {
-	OrderID     string
-	Symbol      string
-	Side        string
-	Quantity    decimal.Decimal
-	Price       decimal.Decimal
-	Status      OrderStatus
-	ExecutionID string
-	UpdatedAt   time.Time
-}
-
-type AccountState struct {
-	mu             sync.RWMutex
-	positions      map[string]decimal.Decimal
-	inFlightOrders map[string]*InFlightOrder
-}
-
-func NewAccountState() *AccountState {
-	return &AccountState{
-		positions:      make(map[string]decimal.Decimal),
-		inFlightOrders: make(map[string]*InFlightOrder),
-	}
-}
-
-func (s *AccountState) ProjectedPosition(symbol, side string, qty decimal.Decimal) decimal.Decimal {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	net := s.positions[symbol]
-
-	for _, order := range s.inFlightOrders {
-		if order.Symbol == symbol {
-			if order.Side == "BUY" {
-				net = net.Add(order.Quantity)
-			} else if order.Side == "SELL" {
-				net = net.Sub(order.Quantity)
-			}
-		}
-	}
-
-	if side == "BUY" {
-		net = net.Add(qty)
-	} else if side == "SELL" {
-		net = net.Sub(qty)
-	}
-
-	return net
-}
-
-func (s *AccountState) Reserve(order events.OrderCreated) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.inFlightOrders[order.OrderID] = &InFlightOrder{
-		OrderID:   order.OrderID,
-		Symbol:    order.Symbol,
-		Side:      order.Side,
-		Quantity:  order.Quantity,
-		Price:     order.Price,
-		Status:    StatusReserved,
-		UpdatedAt: time.Now(),
-	}
-}
-
-func (s *AccountState) MarkSubmitted(orderID, execID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if order, exists := s.inFlightOrders[orderID]; exists {
-		order.Status = StatusSubmitted
-		order.ExecutionID = execID
-		order.UpdatedAt = time.Now()
-	}
-}
-
-func (s *AccountState) Release(orderID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.inFlightOrders, orderID)
-}
-
-func (s *AccountState) OnOrderFilled(filled events.OrderFilled){
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.inFlightOrders, filled.OrderID)
-
-	if filled.Side == "BUY" {
-           s.positions[filled.Symbol] = s.positions[filled.Symbol].Add(filled.Quantity)
-	} else if filled.Side == "SELL" {
-           s.positions[filled.Symbol] = s.positions[filled.Symbol].Sub(filled.Quantity)
-	}
-}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Persistent state: positions, in-flight reservations and both inboxes
+	// live in SQLite now — a restart can no longer under-count positions
+	// and approve orders that breach the limit.
+	db, err := storage.OpenDB(constants.DBPathRisk)
+	if err != nil {
+		log.Fatalf("Risk engine failed to open %s: %v", constants.DBPathRisk, err)
+	}
+	defer db.Close()
+
+	store, err := storage.NewRiskStore(db)
+	if err != nil {
+		log.Fatalf("Failed to migrate risk store: %v", err)
+	}
 
 	rabbit, err := messaging.NewRabbitMQ()
 	if err != nil {
@@ -141,46 +66,44 @@ func main() {
 	}
 	defer orderCh.Close()
 
-
 	lifecycleCh, err := rabbit.Channel()
 	if err != nil {
 		log.Fatalf("Failed to open lifecycle channel: %v", err)
 	}
 	defer lifecycleCh.Close()
 
-	state := NewAccountState()
 	var wg sync.WaitGroup
 
-	intentDedup := dedup.New(15*time.Minute, 50000)
-	lifecycleDedup := dedup.New(15*time.Minute, 50000)
+	// WORKER 1: order intent evaluator (owns orderCh)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runIntentWorker(ctx, rabbit, orderCh, store)
+	}()
 
- 
-	// WORKER 1: Order Intent Evaluator
+	// WORKER 2: order lifecycle tracker (owns lifecycleCh)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		runIntentWorker(ctx, rabbit, orderCh, state, intentDedup)
+		runOrderLifecycleWorker(ctx, rabbit, lifecycleCh, store)
 	}()
- 
-	// WORKER 2: Order Lifecycle Tracker (Submitted & Filled)
+
+	// WORKER 3: reservation reaper (no AMQP channel; shares the *sql.DB,
+	// which MaxOpenConns(1) serializes against the other workers)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		runOrderLifecycleWorker(ctx, rabbit, lifecycleCh, state, lifecycleDedup)
+		runReaper(ctx, store)
 	}()
- 
-	log.Println("Risk engine started with 2 workers. Press Ctrl+C to stop.")
- 
+
+	log.Println("Risk engine started: intent worker, lifecycle worker, reservation reaper.")
 	<-ctx.Done()
 	log.Println("Shutdown signal received. Waiting for workers to finish...")
- 
 	wg.Wait()
 	log.Println("Risk engine stopped cleanly.")
-
 }
 
-
-func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState, deduplicator *dedup.Cache) {
+func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, store *storage.RiskStore) {
 	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskIntents, 10)
 	if err != nil {
 		log.Printf("Intent worker error: %v", err)
@@ -193,84 +116,129 @@ func runIntentWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.C
 			return
 		case msg, ok := <-messages:
 			if !ok {
+				log.Println("Intent worker: channel closed (connection lost). Stopping.")
 				return
 			}
-
-			env, err := events.Unwrap(msg.Body)
-			if err != nil {
-				_ = msg.Nack(false, false)
-				continue
-			}
-
-			var intent events.OrderIntent
-			if err := env.Unpack(&intent); err != nil {
-				_ = msg.Nack(false, false)
-				continue
-			}
-
-			// IDEMPOTENCY CHECK: Ignore duplicate intent evaluation
-			if deduplicator.Check(intent.ID) {
-				log.Printf("[Trace: %s] Duplicate OrderIntent detected [%s]. Skipping.", env.TraceID, intent.ID)
-				_ = msg.Ack(false)
-				continue
-			}
-
-			notional := intent.Price.Mul(intent.Quantity)
-			if intent.Quantity.LessThanOrEqual(decimal.Zero) || intent.Price.LessThanOrEqual(decimal.Zero) || intent.Quantity.GreaterThan(MaxOrderQuantity) || notional.GreaterThan(MaxNotionalValue) {
-				log.Printf("[Trace: %s] [Risk-Intent] REJECTED (Sanity check failed): [%s]", env.TraceID, intent.ID)
-				_ = msg.Ack(false)
-				continue
-			}
-
-			projected := state.ProjectedPosition(intent.Symbol, intent.Side, intent.Quantity)
-			if projected.Abs().GreaterThan(MaxPositionQuantity) {
-				log.Printf("[Trace: %s] [Risk-Intent] REJECTED: Projected pos %s breaches limit %s",env.TraceID, projected.StringFixed(4), MaxPositionQuantity.StringFixed(4))
-				_ = msg.Ack(false)
-				continue
-			}
-
-			order := events.OrderCreated{
-				OrderID:  uuid.NewString(),
-				SignalID: intent.SignalID,
-				Symbol:   intent.Symbol,
-				Side:     intent.Side,
-				Quantity: intent.Quantity,
-				Price:    intent.Price,
-				Time:     time.Now().UnixMilli(),
-			}
-
-			state.Reserve(order)
-
-			body, err := events.Wrap(events.EventTypeOrderCreated, env.TraceID, order)
-			if err != nil {
-				state.Release(order.OrderID)
-				_ = msg.Nack(false, false)
-				continue
-			}
-
-                        log.Printf("[Trace: %s] [Risk-Intent] APPROVED & RESERVED: Order [%s] for intent [%s]", env.TraceID, order.OrderID, intent.ID)
-
-			err = rabbit.PublishPersistent(
-				ch,
-				constants.ExchangeOrders,
-				constants.RoutingKeyOrderCreated+order.Symbol,
-				body,
-			)
-			if err != nil {
-				state.Release(order.OrderID)
-				log.Printf("Failed to publish approved order: %v", err)
-				_ = msg.Nack(false, true)
-				continue
-			}
-
-
-			deduplicator.Set(intent.ID)
-			_ = msg.Ack(false)
+			handleIntent(ctx, rabbit, ch, store, msg)
 		}
 	}
 }
 
-func runOrderLifecycleWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, state *AccountState, deduplicator *dedup.Cache) {
+func handleIntent(
+	ctx context.Context,
+	rabbit *messaging.RabbitMQ,
+	ch *amqp.Channel,
+	store *storage.RiskStore,
+	msg amqp.Delivery,
+) {
+	env, err := events.Unwrap(msg.Body)
+	if err != nil {
+		log.Printf("Failed to unwrap envelope: %v", err)
+		_ = msg.Nack(false, false)
+		return
+	}
+
+	var intent events.OrderIntent
+	if err := env.Unpack(&intent); err != nil {
+		log.Printf("[Trace: %s] Failed to unpack OrderIntent: %v", env.TraceID, err)
+		_ = msg.Nack(false, false)
+		return
+	}
+
+	// An empty intent ID would make every such intent collide on the same
+	// inbox key — treat it as poison, not as an intent.
+	if intent.ID == "" {
+		log.Printf("[Trace: %s] [Risk-Intent] Intent has no ID — discarding as poison.", env.TraceID)
+		_ = msg.Nack(false, false)
+		return
+	}
+
+	// Static validation (shared with the position service — one definition
+	// of "valid order shape" so the two books cannot diverge on it).
+	if verr := events.ValidateOrder(intent.Side, intent.Quantity, intent.Price); verr != nil {
+		log.Printf("[Trace: %s] [Risk-Intent] REJECTED (invalid): intent [%s]: %v", env.TraceID, intent.ID, verr)
+		_ = msg.Nack(false, false)
+		return
+	}
+
+	// Static sanity limits — pure functions of the intent, no state needed.
+	notional := intent.Price.Mul(intent.Quantity)
+	if intent.Quantity.GreaterThan(MaxOrderQuantity) || notional.GreaterThan(MaxNotionalValue) {
+		log.Printf("[Trace: %s] [Risk-Intent] REJECTED (sanity): intent [%s] qty=%s notional=%s",
+			env.TraceID, intent.ID, intent.Quantity, notional)
+		_ = msg.Ack(false)
+		return
+	}
+
+	// Deterministic OrderID: re-evaluating the same intent (crash before
+	// publish, redelivery) converges on the SAME order instead of minting
+	// a second one. Execution derives its ExecutionID from the OrderID the
+	// same way, so the whole pipeline is convergent under replay.
+	order := events.OrderCreated{
+		OrderID:  uuid.NewSHA1(uuid.NameSpaceURL, []byte("order:"+intent.ID)).String(),
+		SignalID: intent.SignalID,
+		Symbol:   intent.Symbol,
+		Side:     intent.Side,
+		Quantity: intent.Quantity,
+		Price:    intent.Price,
+		Time:     time.Now().UnixMilli(),
+	}
+
+	decision, stored, err := store.ApproveAndReserve(ctx, intent, order, MaxPositionQuantity)
+	if err != nil {
+		log.Printf("[Trace: %s] [Risk-Intent] Store error, requeueing: %v", env.TraceID, err)
+		_ = msg.Nack(false, true)
+		return
+	}
+
+	switch decision {
+	case storage.DecisionRejected:
+		log.Printf("[Trace: %s] [Risk-Intent] REJECTED: projected position would breach limit %s",
+			env.TraceID, MaxPositionQuantity.StringFixed(4))
+		_ = msg.Ack(false)
+		return
+
+	case storage.DecisionDuplicate:
+		// Outbox replay: this intent was approved before but the publish
+		// never completed (crash after COMMIT). Re-publish the stored
+		// order; execution dedups on the deterministic OrderID, so even a
+		// double publish is harmless.
+		order = *stored
+		log.Printf("[Trace: %s] [Risk-Intent] REPLAY: re-publishing stored order [%s] for intent [%s]",
+			env.TraceID, order.OrderID, intent.ID)
+
+	default: // DecisionApproved
+		log.Printf("[Trace: %s] [Risk-Intent] APPROVED & RESERVED: order [%s] for intent [%s]",
+			env.TraceID, order.OrderID, intent.ID)
+	}
+
+	// Both Approved and Duplicate publish (Duplicate = outbox replay).
+	body, err := events.Wrap(events.EventTypeOrderCreated, env.TraceID, order)
+	if err != nil {
+		// The approval is already committed; requeue and let the redelivery
+		// replay it from the inbox. Never release the reservation here.
+		log.Printf("[Trace: %s] [Risk-Intent] Wrap failed, requeueing for replay: %v", env.TraceID, err)
+		_ = msg.Nack(false, true)
+		return
+	}
+
+	if err := rabbit.PublishPersistent(
+		ch,
+		constants.ExchangeOrders,
+		constants.RoutingKeyOrderCreated+order.Symbol,
+		body,
+	); err != nil {
+		// Do NOT release: the reservation and outbox row are committed, and
+		// the redelivery replays the stored order from the inbox.
+		log.Printf("[Trace: %s] [Risk-Intent] Publish failed, requeueing for replay: %v", env.TraceID, err)
+		_ = msg.Nack(false, true)
+		return
+	}
+
+	_ = msg.Ack(false)
+}
+
+func runOrderLifecycleWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, store *storage.RiskStore) {
 	messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueRiskOrderLifecycle, 50)
 	if err != nil {
 		log.Printf("Lifecycle worker error: %v", err)
@@ -283,45 +251,99 @@ func runOrderLifecycleWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch
 			return
 		case msg, ok := <-messages:
 			if !ok {
+				log.Println("Lifecycle worker: channel closed (connection lost). Stopping.")
 				return
 			}
+			handleLifecycle(ctx, store, msg)
+		}
+	}
+}
 
-			env, err := events.Unwrap(msg.Body)
+func handleLifecycle(ctx context.Context, store *storage.RiskStore, msg amqp.Delivery) {
+	env, err := events.Unwrap(msg.Body)
+	if err != nil {
+		log.Printf("Failed to unwrap envelope: %v", err)
+		_ = msg.Nack(false, false)
+		return
+	}
+
+	switch env.EventType {
+	case events.EventTypeOrderSubmitted:
+		var submitted events.OrderSubmitted
+		if err := env.Unpack(&submitted); err != nil {
+			// Previously swallowed silently — poison must at least log.
+			log.Printf("[Trace: %s] [Risk-Lifecycle] Malformed OrderSubmitted: %v", env.TraceID, err)
+			_ = msg.Nack(false, false)
+			return
+		}
+		found, err := store.MarkSubmitted(ctx, submitted.OrderID)
+		if err != nil {
+			log.Printf("[Trace: %s] [Risk-Lifecycle] Store error on SUBMITTED [%s], requeueing: %v",
+				env.TraceID, submitted.OrderID, err)
+			_ = msg.Nack(false, true)
+			return
+		}
+		if !found {
+			log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] SUBMITTED (ExecID: %s) — no live reservation (already filled or reaped)",
+				env.TraceID, submitted.OrderID, submitted.ExecutionID)
+		} else {
+			log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] confirmed SUBMITTED at exchange (ExecID: %s)",
+				env.TraceID, submitted.OrderID, submitted.ExecutionID)
+		}
+		_ = msg.Ack(false)
+
+	case events.EventTypeOrderFilled:
+		var fill events.OrderFilled
+		if err := env.Unpack(&fill); err != nil {
+			log.Printf("[Trace: %s] [Risk-Lifecycle] Malformed OrderFilled: %v", env.TraceID, err)
+			_ = msg.Nack(false, false)
+			return
+		}
+		if fill.ExecutionID == "" {
+			log.Printf("[Trace: %s] [Risk-Lifecycle] Fill has no ExecutionID — discarding as poison.", env.TraceID)
+			_ = msg.Nack(false, false)
+			return
+		}
+		if err := events.ValidateOrder(fill.Side, fill.Quantity, fill.Price); err != nil {
+			log.Printf("[Trace: %s] [Risk-Lifecycle] Invalid fill [%s]: %v", env.TraceID, fill.ExecutionID, err)
+			_ = msg.Nack(false, false)
+			return
+		}
+		applied, err := store.ApplyFill(ctx, fill)
+		if err != nil {
+			log.Printf("[Trace: %s] [Risk-Lifecycle] Store error on fill [%s], requeueing: %v",
+				env.TraceID, fill.ExecutionID, err)
+			_ = msg.Nack(false, true)
+			return
+		}
+		if applied {
+			log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] FILLED. Reservation released.", env.TraceID, fill.OrderID)
+		} else {
+			log.Printf("[Trace: %s] [Risk-Lifecycle] Duplicate fill [%s] skipped.", env.TraceID, fill.ExecutionID)
+		}
+		_ = msg.Ack(false)
+
+	default:
+		_ = msg.Ack(false)
+	}
+}
+
+func runReaper(ctx context.Context, store *storage.RiskStore) {
+	ticker := time.NewTicker(reapInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			n, err := store.ReapStale(ctx, reservedMaxAge, submittedMaxAge)
 			if err != nil {
-				_ = msg.Nack(false, false)
+				log.Printf("[Risk-Reaper] Failed to reap stale reservations: %v", err)
 				continue
 			}
-
-
-			switch env.EventType {
-			case events.EventTypeOrderSubmitted:
-				var submitted events.OrderSubmitted
-				if err := env.Unpack(&submitted); err == nil {
-					state.MarkSubmitted(submitted.OrderID, submitted.ExecutionID)
-					log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] confirmed SUBMITTED at exchange (ExecID: %s)",env.TraceID, submitted.OrderID, submitted.ExecutionID)
-				}
-
-			case events.EventTypeOrderFilled:
-				var filled events.OrderFilled
-				if err := env.Unpack(&filled); err == nil {
-
-					// IDEMPOTENCY CHECK: Skip duplicate fills
-					if deduplicator.Check(filled.ExecutionID) {
-						log.Printf("[Trace: %s] [Risk-Lifecycle] Duplicate OrderFilled detected for ExecutionID [%s]. Skipping.", env.TraceID, filled.ExecutionID)
-						_ = msg.Ack(false)
-						continue
-					}
-
-					state.OnOrderFilled(filled)
-					
-					log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] FILLED. Released in-flight reservation.",env.TraceID, filled.OrderID)
-					
-					deduplicator.Set(filled.ExecutionID)
-				}
+			if n > 0 {
+				log.Printf("[Risk-Reaper] Released %d stale reservation(s).", n)
 			}
-
-			_ = msg.Ack(false)
-			
 		}
 	}
 }
