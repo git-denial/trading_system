@@ -21,8 +21,11 @@ go.work.sum
 # OS
 .DS_Store
 
-# SQLite artifacts
+# SQLite state files (one per service; runtime data, never commit)
 data/
 *.db
 *.db-wal
 *.db-shm
+
+# Chaos harness run artifacts (per-scenario service logs)
+chaos-logs/

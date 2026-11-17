@@ -1,0 +1,667 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/shopspring/decimal"
+
+	"trading-system/constants"
+	"trading-system/internal/messaging"
+	"trading-system/pkg/events"
+)
+
+// serviceNames in canonical start order.
+var serviceNames = []string{"market-data", "strategy", "risk", "execution", "position"}
+
+// queuesOwnedBy maps a service to the queues its consumers attach to —
+// used for readiness polling and for deciding which service to restart
+// when a queue refuses to drain.
+var queuesOwnedBy = map[string][]string{
+	"market-data": {},
+	"strategy":    {constants.QueueStrategyMarketData},
+	"risk":        {constants.QueueRiskIntents, constants.QueueRiskOrderLifecycle},
+	"execution":   {constants.QueueExecutionOrders},
+	"position":    {constants.QueuePositionFills},
+}
+
+// stateQueues carry events that mutate persistent state; residue there
+// after a drain means an event was never processed.
+var stateQueues = []string{
+	constants.QueueRiskIntents,
+	constants.QueueRiskOrderLifecycle,
+	constants.QueueExecutionOrders,
+	constants.QueuePositionFills,
+}
+
+// harness owns the service processes, logs and broker handle for one run.
+type harness struct {
+	ctx      context.Context
+	cfg      config
+	rng      *rand.Rand
+	suiteDir string
+	scenDir  string
+	broker   *messaging.RabbitMQ
+
+	mu   sync.Mutex
+	svcs map[string]*svc
+
+	cur     *ScenarioResult // scenario being executed (replay probe appends checks here)
+	aborted error           // set when a service exits unexpectedly
+}
+
+// svc is one running service binary.
+type svc struct {
+	cmd      *exec.Cmd
+	logPath  string
+	exited   chan struct{}
+	mu       sync.Mutex
+	expected bool // stop/kill was commanded by the harness
+	exitErr  error
+}
+
+func newHarness(ctx context.Context, cfg config) (*harness, error) {
+	// Everything the harness touches is relative to the repo root.
+	if _, err := os.Stat(filepath.Join("cmd", "risk")); err != nil {
+		return nil, fmt.Errorf("run from the repo root (cannot see cmd/risk): %w", err)
+	}
+
+	if _, err := exec.LookPath("go"); err != nil {
+		return nil, fmt.Errorf("go not found in PATH: %w", err)
+	}
+
+	fmt.Println("==> building all service binaries...")
+	build := exec.CommandContext(ctx, "go", "build", "-o", "bin/", "./cmd/...")
+	if out, err := build.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("go build failed: %v\n%s", err, out)
+	}
+
+	// Stop anything left over from a previous run (same anchored patterns
+	// as reset_script.sh so an editor with a source file open survives).
+	preClean()
+
+	suiteDir := filepath.Join("chaos-logs", time.Now().Format("20060102-150405"))
+	if err := os.MkdirAll(suiteDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	return &harness{
+		ctx:      ctx,
+		cfg:      cfg,
+		rng:      rand.New(rand.NewSource(cfg.seed)),
+		suiteDir: suiteDir,
+		svcs:     map[string]*svc{},
+	}, nil
+}
+
+// shutdown is the suite-level cleanup: kill everything we started.
+func (h *harness) shutdown() {
+	h.stopAll(2 * time.Second)
+	if h.broker != nil {
+		h.broker.Close()
+	}
+}
+
+// ---- scenario lifecycle ----------------------------------------------------
+
+// runScenario executes one scenario end to end and returns its verdict.
+func (h *harness) runScenario(sc scenario) ScenarioResult {
+	started := time.Now()
+	res := ScenarioResult{Name: sc.name, Verdict: Pass, Fills: -1}
+	h.cur = &res
+	h.aborted = nil
+	h.stopAll(2 * time.Second) // belt and braces: nothing should be running
+
+	scenDir := filepath.Join(h.suiteDir, sc.name)
+	_ = os.MkdirAll(scenDir, 0o755)
+	h.scenDir = scenDir
+
+	defer func() {
+		h.stopAll(5 * time.Second)
+		if h.broker != nil {
+			h.broker.Close()
+			h.broker = nil
+		}
+	}()
+
+	// Virgin state for every scenario.
+	if err := h.runTool("reset", "./bin/reset"); err != nil {
+		res.Verdict = Fail
+		res.Checks = append(res.Checks, CheckResult{"reset", Fail, err.Error()})
+		return finish(res, started)
+	}
+	if err := h.runTool("setup", "./bin/setup"); err != nil {
+		res.Verdict = Fail
+		res.Checks = append(res.Checks, CheckResult{"setup", Fail, err.Error()})
+		return finish(res, started)
+	}
+
+	broker, err := messaging.NewRabbitMQ()
+	if err != nil {
+		res.Verdict = Fail
+		res.Checks = append(res.Checks, CheckResult{"broker", Fail, "unreachable: " + err.Error()})
+		return finish(res, started)
+	}
+	h.broker = broker
+
+	// The scenario itself (start / soak / fault / recover).
+	sc.run(h)
+	if h.aborted != nil {
+		res.AbortedMsg = h.aborted.Error()
+	}
+
+	// Shared epilogue: drain the pipeline, stop everything, verify.
+	h.drainAndStop()
+
+	snap, snapErr := readSnapshot(constants.DBPathPosition, constants.DBPathRisk)
+	if snapErr != nil {
+		res.Checks = append(res.Checks, CheckResult{"snapshot", Fail, snapErr.Error()})
+	} else {
+		res.Fills = snap.FillsPos
+		res.StateRows = snap.PositionRows
+	}
+	res.Checks = append(res.Checks, runDBChecks(constants.DBPathPosition, constants.DBPathRisk, h.cfg.maxPosition)...)
+	res.Checks = append(res.Checks, h.queueChecks()...)
+
+	for _, c := range res.Checks {
+		if c.Status == Fail {
+			res.Verdict = Fail
+			break
+		}
+	}
+	if h.aborted != nil {
+		res.Verdict = Fail
+	}
+	return finish(res, started)
+}
+
+func finish(res ScenarioResult, started time.Time) ScenarioResult {
+	res.Duration = time.Since(started)
+	return res
+}
+
+// ---- process management ----------------------------------------------------
+
+// start launches service binaries by name.
+func (h *harness) start(names ...string) {
+	for _, name := range names {
+		h.startOne(name)
+	}
+}
+
+func (h *harness) startAll() {
+	h.start(serviceNames...)
+}
+
+func (h *harness) startOne(name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if s := h.svcs[name]; s != nil && !s.done() {
+		return // already running
+	}
+
+	logPath := filepath.Join(h.scenDir, name+".log")
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		h.abort(fmt.Errorf("open log for %s: %w", name, err))
+		return
+	}
+	fmt.Fprintf(f, "\n==== start %s @ %s ====\n", name, time.Now().Format(time.RFC3339))
+
+	cmd := exec.Command("./bin/" + name)
+	cmd.Stdout = f
+	cmd.Stderr = f
+	if err := cmd.Start(); err != nil {
+		f.Close()
+		h.abort(fmt.Errorf("start %s: %w", name, err))
+		return
+	}
+
+	s := &svc{cmd: cmd, logPath: logPath, exited: make(chan struct{})}
+	h.svcs[name] = s
+	go func() {
+		err := cmd.Wait()
+		s.mu.Lock()
+		s.exitErr = err
+		s.mu.Unlock()
+		_ = f.Close()
+		close(s.exited)
+	}()
+}
+
+func (s *svc) done() bool {
+	select {
+	case <-s.exited:
+		return true
+	default:
+		return false
+	}
+}
+
+// stop sends SIGTERM (graceful for risk/position, immediate for the others)
+// and escalates to SIGKILL after grace.
+func (h *harness) stop(name string, grace time.Duration) {
+	h.mu.Lock()
+	s := h.svcs[name]
+	h.mu.Unlock()
+	if s == nil || s.done() {
+		return
+	}
+	s.mu.Lock()
+	s.expected = true
+	s.mu.Unlock()
+	_ = s.cmd.Process.Signal(syscall.SIGTERM)
+
+	select {
+	case <-s.exited:
+	case <-time.After(grace):
+		_ = s.cmd.Process.Kill()
+		<-s.exited
+	}
+}
+
+func (h *harness) stopAll(grace time.Duration) {
+	var wg sync.WaitGroup
+	for _, name := range serviceNames {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			h.stop(name, grace)
+		}(name)
+	}
+	wg.Wait()
+}
+
+// kill9 crashes services immediately (the fault).
+func (h *harness) kill9(names ...string) {
+	for _, name := range names {
+		h.mu.Lock()
+		s := h.svcs[name]
+		h.mu.Unlock()
+		if s == nil || s.done() {
+			continue
+		}
+		s.mu.Lock()
+		s.expected = true // the crash is intentional; don't flag as early exit
+		s.mu.Unlock()
+		_ = s.cmd.Process.Kill()
+		<-s.exited
+		h.notef("SIGKILL %s", name)
+	}
+}
+
+// fault kills the named services at a random offset inside the kill window.
+func (h *harness) fault(names ...string) {
+	delay := time.Duration(h.rng.Int63n(int64(h.cfg.killWindow) + 1))
+	h.notef("fault in %s: SIGKILL %s", delay, strings.Join(names, ", "))
+	if !h.sleep(delay) {
+		return
+	}
+	h.kill9(names...)
+}
+
+// sleep waits for d, respecting cancellation and aborts.
+// Returns false when the scenario should stop early.
+func (h *harness) sleep(d time.Duration) bool {
+	select {
+	case <-h.ctx.Done():
+		return false
+	case <-time.After(d):
+	}
+	h.checkAlive()
+	return h.aborted == nil && h.ctx.Err() == nil
+}
+
+// checkAlive flags services that died without being asked to.
+func (h *harness) checkAlive() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, name := range serviceNames {
+		s := h.svcs[name]
+		if s == nil || !s.done() {
+			continue
+		}
+		s.mu.Lock()
+		expected, exitErr := s.expected, s.exitErr
+		s.mu.Unlock()
+		if !expected && h.aborted == nil {
+			if exitErr != nil {
+				h.aborted = fmt.Errorf("%s exited unexpectedly (%v) — see %s\n%s",
+					name, exitErr, s.logPath, tailLog(s.logPath, 12))
+			} else {
+				h.aborted = fmt.Errorf("%s exited unexpectedly — see %s\n%s",
+					name, s.logPath, tailLog(s.logPath, 12))
+			}
+		}
+	}
+}
+
+// abort records a fatal harness-side problem.
+func (h *harness) abort(err error) {
+	if h.aborted == nil {
+		h.aborted = err
+	}
+}
+
+// runTool runs one of our own binaries (reset, setup) with output captured.
+func (h *harness) runTool(name, bin string) error {
+	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin).CombinedOutput()
+	logPath := filepath.Join(h.scenDir, name+".log")
+	_ = os.WriteFile(logPath, out, 0o644)
+	if err != nil {
+		tail := strings.ReplaceAll(strings.TrimSpace(tailString(string(out), 8)), "\n", " | ")
+		return fmt.Errorf("%s failed: %v — %s (full log: %s)", bin, err, tail, logPath)
+	}
+	return nil
+}
+
+// ---- notes -----------------------------------------------------------------
+
+func (h *harness) note(msg string) { h.notef("%s", msg) }
+func (h *harness) notef(f string, a ...any) {
+	fmt.Printf("    "+f+"\n", a...)
+}
+
+// ---- AMQP helpers ----------------------------------------------------------
+
+// queueDepth asks the broker for a queue's ready-message and consumer counts.
+func (h *harness) queueDepth(name string) (ready, consumers int, err error) {
+	if h.broker == nil {
+		return 0, 0, errors.New("no broker connection")
+	}
+	ch, err := h.broker.Channel()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer ch.Close()
+	q, err := ch.QueueDeclarePassive(name, true, false, false, false, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	return q.Messages, q.Consumers, nil
+}
+
+// waitReady blocks until every queue owned by the named services has at
+// least one consumer attached.
+func (h *harness) waitReady(names ...string) bool {
+	deadline := time.Now().Add(h.cfg.readyWait)
+	for time.Now().Before(deadline) {
+		ok := true
+		for _, name := range names {
+			for _, q := range queuesOwnedBy[name] {
+				_, consumers, err := h.queueDepth(q)
+				if err != nil || consumers < 1 {
+					ok = false
+				}
+			}
+		}
+		if ok {
+			h.sleep(500 * time.Millisecond) // let consumers finish attaching
+			return h.aborted == nil
+		}
+		if !h.sleepInner(300 * time.Millisecond) {
+			return false
+		}
+	}
+	h.abort(fmt.Errorf("services did not attach consumers within %s — is RabbitMQ healthy? see logs in %s", h.cfg.readyWait, h.scenDir))
+	return false
+}
+
+func (h *harness) waitReadyAll() bool {
+	return h.waitReady(serviceNames...)
+}
+
+// sleepInner is sleep without the checkAlive pass (used inside polling).
+func (h *harness) sleepInner(d time.Duration) bool {
+	select {
+	case <-h.ctx.Done():
+		return false
+	case <-time.After(d):
+	}
+	return true
+}
+
+// ---- drain -----------------------------------------------------------------
+
+// drainAndStop empties the pipeline in cascade order and stops services:
+//
+//  1. stop market-data (the only event source)
+//  2. wait until the state queues sit at zero ready messages, stably
+//  3. stop the remaining services
+//  4. if state queues still have residue, restart just enough consumers
+//     to drain it (up to two sweeps) — residue usually means a message was
+//     mid-flight at SIGTERM; persistent residue means a stuck/poison loop
+func (h *harness) drainAndStop() {
+	h.stop("market-data", 3*time.Second)
+
+	stable := 0
+	deadline := time.Now().Add(h.cfg.drainWait)
+	for time.Now().Before(deadline) && stable < 3 {
+		clean := true
+		for _, q := range stateQueues {
+			if ready, _, err := h.queueDepth(q); err != nil || ready > 0 {
+				clean = false
+			}
+		}
+		if clean {
+			stable++
+		} else {
+			stable = 0
+		}
+		if !h.sleepInner(500 * time.Millisecond) {
+			return
+		}
+	}
+
+	for _, name := range []string{"strategy", "execution", "risk", "position"} {
+		h.stop(name, 8*time.Second)
+	}
+	h.sleepInner(1 * time.Second) // unacked messages return to ready
+
+	// Sweep: restart the owner of any queue with residue, let it drain.
+	for sweep := 0; sweep < 2; sweep++ {
+		dirty := h.dirtyStateQueues()
+		if len(dirty) == 0 {
+			return
+		}
+		h.notef("drain sweep %d: residue in %s — restarting its consumer", sweep+1, strings.Join(dirty, ", "))
+		owners := map[string]bool{}
+		for _, q := range dirty {
+			owners[ownerOf(q)] = true
+		}
+		for owner := range owners {
+			h.startOne(owner)
+		}
+		h.sleepInner(3 * time.Second)
+		for owner := range owners {
+			h.stop(owner, 5*time.Second)
+		}
+		h.sleepInner(500 * time.Millisecond)
+	}
+}
+
+func (h *harness) dirtyStateQueues() []string {
+	var dirty []string
+	for _, q := range stateQueues {
+		if ready, _, err := h.queueDepth(q); err == nil && ready > 0 {
+			dirty = append(dirty, q)
+		}
+	}
+	return dirty
+}
+
+func ownerOf(queue string) string {
+	for svc, queues := range queuesOwnedBy {
+		for _, q := range queues {
+			if q == queue {
+				return svc
+			}
+		}
+	}
+	return "risk" // unreachable for known queues
+}
+
+// queueChecks verifies I5 after everything is stopped.
+func (h *harness) queueChecks() []CheckResult {
+	var out []CheckResult
+	for _, q := range stateQueues {
+		ready, _, err := h.queueDepth(q)
+		switch {
+		case err != nil:
+			out = append(out, CheckResult{"queue " + q, Fail, "cannot inspect: " + err.Error()})
+		case ready > 0:
+			out = append(out, CheckResult{"queue " + q, Fail, fmt.Sprintf("%d message(s) stranded — never processed and no consumer running", ready)})
+		default:
+			out = append(out, CheckResult{"queue " + q, Pass, "empty"})
+		}
+	}
+	// Ticks are ephemeral market data, not state: residue is worth noting
+	// but not a correctness failure.
+	if ready, _, err := h.queueDepth(constants.QueueStrategyMarketData); err == nil && ready > 0 {
+		out = append(out, CheckResult{"queue strategy.market-data", Info,
+			fmt.Sprintf("%d tick(s) left mid-flight at shutdown — ephemeral, not state", ready)})
+	}
+	return out
+}
+
+// ---- replay probe ----------------------------------------------------------
+
+// replayProbe publishes a fill, waits for both services to apply it, then
+// republishes the identical envelope and verifies nothing changes.
+// The probe SELLS: selling never grows a long position past the limit, so
+// the probe cannot itself breach the invariant it helps verify.
+func (h *harness) replayProbe() {
+	execID := fmt.Sprintf("chaos-replay-%d", h.rng.Int63())
+	fill := events.OrderFilled{
+		OrderID:     "chaos-replay-order",
+		ExecutionID: execID,
+		Symbol:      "BTCUSDT",
+		Side:        "SELL",
+		Quantity:    decimal.RequireFromString("0.01"),
+		Price:       decimal.RequireFromString("65000"),
+		Time:        time.Now().UnixMilli(),
+	}
+	body, err := events.Wrap(events.EventTypeOrderFilled, "chaos-replay", fill)
+	if err != nil {
+		h.abort(err)
+		return
+	}
+
+	publish := func() error {
+		ch, err := h.broker.Channel()
+		if err != nil {
+			return err
+		}
+		defer ch.Close()
+		return h.broker.Publish(ch, constants.ExchangeFills, constants.RoutingKeyOrderFilled, body)
+	}
+
+	if err := publish(); err != nil {
+		h.abort(fmt.Errorf("replay probe publish: %w", err))
+		return
+	}
+
+	// Wait until both inboxes know the probe fill.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		pIn, rIn := inboxHas(constants.DBPathPosition, execID), inboxHas(constants.DBPathRisk, execID)
+		if pIn && rIn {
+			break
+		}
+		if !h.sleepInner(300 * time.Millisecond) {
+			return
+		}
+	}
+	if !(inboxHas(constants.DBPathPosition, execID) && inboxHas(constants.DBPathRisk, execID)) {
+		h.notef("replay probe: fill %s was never applied by both services — see checks", execID)
+		return
+	}
+
+	before, err := readSnapshot(constants.DBPathPosition, constants.DBPathRisk)
+	if err != nil {
+		h.abort(err)
+		return
+	}
+
+	// The actual attack: byte-identical redelivery of an applied fill.
+	if err := publish(); err != nil {
+		h.abort(fmt.Errorf("replay probe republish: %w", err))
+		return
+	}
+	h.notef("replay probe: republished fill %s (duplicate delivery)", execID)
+	h.sleepInner(3 * time.Second)
+
+	after, err := readSnapshot(constants.DBPathPosition, constants.DBPathRisk)
+	if err != nil {
+		h.abort(err)
+		return
+	}
+
+	switch {
+	case after.FillsPos != before.FillsPos || after.FillsRisk != before.FillsRisk:
+		h.notef("replay probe FAIL: inbox counts changed %d/%d -> %d/%d",
+			before.FillsPos, before.FillsRisk, after.FillsPos, after.FillsRisk)
+		h.cur.Checks = append(h.cur.Checks, CheckResult{"replay idempotency", Fail,
+			fmt.Sprintf("a redelivered fill was applied AGAIN: inboxes grew %d/%d -> %d/%d",
+				before.FillsPos, before.FillsRisk, after.FillsPos, after.FillsRisk)})
+	case after.Summary() != before.Summary():
+		h.notef("replay probe FAIL: positions changed on duplicate delivery")
+		h.cur.Checks = append(h.cur.Checks, CheckResult{"replay idempotency", Fail,
+			fmt.Sprintf("positions changed on a duplicate fill: %s -> %s", before.Summary(), after.Summary())})
+	default:
+		h.cur.Checks = append(h.cur.Checks, CheckResult{"replay idempotency", Pass,
+			fmt.Sprintf("duplicate fill %s ignored by both services (inboxes still %d/%d)",
+				execID, after.FillsPos, after.FillsRisk)})
+	}
+}
+
+// ---- misc ------------------------------------------------------------------
+
+// preClean kills leftover service processes from earlier runs. Patterns are
+// anchored so an editor that has cmd/risk/main.go open is not killed.
+func preClean() {
+	for _, svc := range serviceNames {
+		_ = exec.Command("pkill", "-f", "bin/"+svc+"$").Run()
+		_ = exec.Command("pkill", "-f", "go run ./cmd/"+svc+"$").Run()
+	}
+	time.Sleep(500 * time.Millisecond)
+}
+
+// tailLog returns the last n lines of a file (for failure reports).
+func tailLog(path string, n int) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var lines []string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+	}
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return "  " + strings.Join(lines, "\n  ")
+}
+
+func tailString(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
