@@ -538,11 +538,64 @@ func (h *harness) queueChecks() []CheckResult {
 
 // ---- replay probe ----------------------------------------------------------
 
+// quiesce stops the pipeline's only event source (market-data) and waits
+// until nothing moves: every state queue at zero ready messages and two
+// consecutive database snapshots identical. Once it returns, any change to
+// the databases is attributable to the harness itself — the precondition
+// the replay probe needs to interpret its before/after diff.
+func (h *harness) quiesce() bool {
+	h.stop("market-data", 3*time.Second)
+
+	deadline := time.Now().Add(h.cfg.drainWait)
+	var lastSummary string
+	stable := 0
+	for time.Now().Before(deadline) {
+		queuesClean := true
+		for _, q := range stateQueues {
+			if ready, _, err := h.queueDepth(q); err != nil || ready > 0 {
+				queuesClean = false
+				break
+			}
+		}
+		if queuesClean {
+			if snap, err := readSnapshot(constants.DBPathPosition, constants.DBPathRisk); err == nil {
+				if snap.Summary() == lastSummary {
+					stable++
+				} else {
+					lastSummary, stable = snap.Summary(), 0
+				}
+			}
+		} else {
+			stable, lastSummary = 0, ""
+		}
+		if stable >= 2 {
+			h.notef("replay probe: pipeline quiet — market-data stopped, queues empty, databases stable")
+			return true
+		}
+		if !h.sleepInner(500 * time.Millisecond) {
+			return false
+		}
+	}
+	h.notef("replay probe: pipeline never fully quieted within %s — measuring anyway; leaked traffic will be named in the check", h.cfg.drainWait)
+	return true
+}
+
 // replayProbe publishes a fill, waits for both services to apply it, then
 // republishes the identical envelope and verifies nothing changes.
+//
+// The probe runs on a quiesced pipeline. With all five services trading at
+// ~1 fill/s, a live pipeline mints new fills inside any measurement window,
+// and every new fill grows both inboxes by one — the exact signature this
+// probe treats as "applied again". Quiescing first makes any change during
+// the window attributable to the redelivery alone.
+//
 // The probe SELLS: selling never grows a long position past the limit, so
 // the probe cannot itself breach the invariant it helps verify.
 func (h *harness) replayProbe() {
+	if !h.quiesce() {
+		return
+	}
+
 	execID := fmt.Sprintf("chaos-replay-%d", h.rng.Int63())
 	fill := events.OrderFilled{
 		OrderID:     "chaos-replay-order",
@@ -585,13 +638,24 @@ func (h *harness) replayProbe() {
 		}
 	}
 	if !(inboxHas(constants.DBPathPosition, execID) && inboxHas(constants.DBPathRisk, execID)) {
-		h.notef("replay probe: fill %s was never applied by both services — see checks", execID)
+		// FAIL, not just a note: a consumer that stopped applying would
+		// otherwise make the probe pass vacuously ("nothing changed"
+		// because nothing was ever processed).
+		h.notef("replay probe: fill %s was never applied by both services", execID)
+		h.cur.Checks = append(h.cur.Checks, CheckResult{"replay idempotency", Fail,
+			fmt.Sprintf("probe fill %s never reached both inboxes within 10s on a quiesced pipeline — consumers not applying fills, replay unverifiable", execID)})
 		return
 	}
 
 	before, err := readSnapshot(constants.DBPathPosition, constants.DBPathRisk)
 	if err != nil {
 		h.abort(err)
+		return
+	}
+	beforePos, errPos := loadFillIDs(constants.DBPathPosition)
+	beforeRisk, errRisk := loadFillIDs(constants.DBPathRisk)
+	if errPos != nil || errRisk != nil {
+		h.abort(fmt.Errorf("replay probe before-ids: %v / %v", errPos, errRisk))
 		return
 	}
 
@@ -611,11 +675,24 @@ func (h *harness) replayProbe() {
 
 	switch {
 	case after.FillsPos != before.FillsPos || after.FillsRisk != before.FillsRisk:
+		// A duplicate cannot add an inbox row (execution_id is the primary
+		// key), so any growth is NEW fills. Name them: leaked live traffic
+		// is a quiesce failure, not a replay failure — the distinction the
+		// old message could not make.
+		afterPos, _ := loadFillIDs(constants.DBPathPosition)
+		afterRisk, _ := loadFillIDs(constants.DBPathRisk)
+		leakedPos, leakedRisk := setDiff(afterPos, beforePos), setDiff(afterRisk, beforeRisk)
+		detail := fmt.Sprintf("inboxes grew %d/%d -> %d/%d",
+			before.FillsPos, before.FillsRisk, after.FillsPos, after.FillsRisk)
+		if len(leakedPos) > 0 || len(leakedRisk) > 0 {
+			detail += fmt.Sprintf(" — growth is NEW execution ids (position: %s, risk: %s): live traffic leaked into the window (quiesce failed); the duplicate itself was not re-applied",
+				preview(leakedPos), preview(leakedRisk))
+		} else {
+			detail += " with no new execution ids — the redelivered fill was applied again"
+		}
 		h.notef("replay probe FAIL: inbox counts changed %d/%d -> %d/%d",
 			before.FillsPos, before.FillsRisk, after.FillsPos, after.FillsRisk)
-		h.cur.Checks = append(h.cur.Checks, CheckResult{"replay idempotency", Fail,
-			fmt.Sprintf("a redelivered fill was applied AGAIN: inboxes grew %d/%d -> %d/%d",
-				before.FillsPos, before.FillsRisk, after.FillsPos, after.FillsRisk)})
+		h.cur.Checks = append(h.cur.Checks, CheckResult{"replay idempotency", Fail, detail})
 	case after.Summary() != before.Summary():
 		h.notef("replay probe FAIL: positions changed on duplicate delivery")
 		h.cur.Checks = append(h.cur.Checks, CheckResult{"replay idempotency", Fail,
