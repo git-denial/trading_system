@@ -1,20 +1,40 @@
 package main
 
 import (
+	"flag"
+	"fmt"
 	"log"
 	"time"
-	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
 	"trading-system/constants"
 	"trading-system/internal/messaging"
-	"trading-system/pkg/events"
 	"trading-system/pkg/dedup"
+	"trading-system/pkg/events"
+	"trading-system/pkg/strategy"
 )
 
 func main() {
+	window := flag.Int("window", 20, "rolling number of prices per symbol behind the mean-reversion mean")
+	band := flag.String("band", "0.005", "signal band around the rolling mean, as a fraction (0.005 = 0.5%%: above -> SELL, below -> BUY)")
+	flag.Parse()
+
+	bandDec, err := decimal.NewFromString(*band)
+	if err != nil || !bandDec.IsPositive() {
+		log.Fatalf("-band must be a positive fraction (e.g. 0.005), got %q", *band)
+	}
+	if *window < 2 {
+		log.Fatalf("-window must be >= 2, got %d", *window)
+	}
+
+	// The engine trades once it has half a window of history.
+	warmup := *window / 2
+	if warmup < 1 {
+		warmup = 1
+	}
+
 	rabbit, err := messaging.NewRabbitMQ()
 	if err != nil {
 		log.Fatal(err)
@@ -33,7 +53,9 @@ func main() {
 	}
 
 	deduplicator := dedup.New(3*time.Minute, 10000)
-	log.Println("Strategy service started. Waiting for market data...")
+	engine := strategy.New(*window, warmup, bandDec, decimal.RequireFromString("0.01"))
+	log.Printf("Strategy service started. Mean-reversion engine: window=%d warmup=%d band=%s%% qty=0.01",
+		*window, warmup, bandDec.Mul(decimal.NewFromInt(100)).StringFixed(2))
 
 	for message := range messages {
 		env, err := events.Unwrap(message.Body)
@@ -49,7 +71,7 @@ func main() {
 			_ = message.Nack(false, false)
 			continue
 		}
-		
+
 		// IDEMPOTENCY CHECK: Dedup repeated ticks
 		tickKey := fmt.Sprintf("%s:%d", tick.Symbol, tick.Time)
 		if deduplicator.Check(tickKey) {
@@ -58,15 +80,27 @@ func main() {
 			continue
 		}
 
-		log.Printf("[Trace: %s] Received %s: price=%s volume=%s",env.TraceID, tick.Symbol, tick.Price.StringFixed(2), tick.Volume.StringFixed(4))
+		log.Printf("[Trace: %s] Received %s: price=%s volume=%s", env.TraceID, tick.Symbol, tick.Price.StringFixed(2), tick.Volume.StringFixed(4))
 
-		// Fixed quantity per intent
+		// THE DECISION: price against the rolling mean-reversion band.
+		// Above the band -> SELL strength; below -> BUY the dip; inside -> wait.
+		signal, fire := engine.Observe(tick.Symbol, tick.Price)
+		if !fire {
+			// Inside the band: nothing to trade. Mark the tick seen so a
+			// redelivery cannot observe it into the window twice.
+			deduplicator.Set(tickKey)
+			_ = message.Ack(false)
+			continue
+		}
+
+		log.Printf("[Trace: %s] Signal: %s", env.TraceID, signal.Reason)
+
 		intent := events.OrderIntent{
 			ID:       uuid.NewString(),
 			SignalID: uuid.NewString(),
 			Symbol:   tick.Symbol,
-			Side:     "BUY",
-			Quantity: decimal.RequireFromString("0.01"),
+			Side:     signal.Side,
+			Quantity: signal.Quantity,
 			Price:    tick.Price,
 			Time:     time.Now().UnixMilli(),
 		}
@@ -94,7 +128,7 @@ func main() {
 
 			continue
 		}
-		
+
 		deduplicator.Set(tickKey)
 		_ = message.Ack(false)
 	}

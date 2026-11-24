@@ -584,16 +584,27 @@ func (h *harness) quiesce() bool {
 // republishes the identical envelope and verifies nothing changes.
 //
 // The probe runs on a quiesced pipeline. With all five services trading at
-// ~1 fill/s, a live pipeline mints new fills inside any measurement window,
-// and every new fill grows both inboxes by one — the exact signature this
-// probe treats as "applied again". Quiescing first makes any change during
-// the window attributable to the redelivery alone.
+// several fills per second (one stream per symbol), a live pipeline mints
+// new fills inside any measurement window, and every new fill grows both
+// inboxes by one — the exact signature this probe treats as "applied
+// again". Quiescing first makes any change during the window attributable
+// to the redelivery alone.
 //
-// The probe SELLS: selling never grows a long position past the limit, so
-// the probe cannot itself breach the invariant it helps verify.
+// The probe trades against the book: it seeds the side that REDUCES the
+// current BTCUSDT settled position (BUY when short, SELL otherwise). With
+// a two-sided strategy the book may be short when the probe runs, and a
+// hardcoded SELL could push it past the -limit — the probe must never
+// itself breach the invariant it helps verify.
 func (h *harness) replayProbe() {
 	if !h.quiesce() {
 		return
+	}
+
+	side := "SELL"
+	if snap, err := readSnapshot(constants.DBPathPosition, constants.DBPathRisk); err == nil {
+		if q, ok := snap.riskQty["BTCUSDT"]; ok && q.IsNegative() {
+			side = "BUY"
+		}
 	}
 
 	execID := fmt.Sprintf("chaos-replay-%d", h.rng.Int63())
@@ -601,7 +612,7 @@ func (h *harness) replayProbe() {
 		OrderID:     "chaos-replay-order",
 		ExecutionID: execID,
 		Symbol:      "BTCUSDT",
-		Side:        "SELL",
+		Side:        side,
 		Quantity:    decimal.RequireFromString("0.01"),
 		Price:       decimal.RequireFromString("65000"),
 		Time:        time.Now().UnixMilli(),
