@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Trading System Dashboard</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/sse.min.js" defer></script>
+  <script src="/static/echarts.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="shell" hx-ext="sse" sse-connect="/events">
+    <header class="topbar">
+      <div class="brand">
+        <span class="pulse-dot" id="sse-dot"></span>
+        <div>
+          <h1>Trading System Live Desk</h1>
+          <p class="subtitle">HTMX SSE (<code>PositionUpdated</code> &amp; <code>in_flight_orders</code>) + Apache ECharts</p>
+        </div>
+      </div>
+      <div class="header-meta">
+        <span class="pill" id="chart-status">Charts: connecting...</span>
+        <span class="pill">Limit: |qty| &le; {{.Summary.MaxPosition}}</span>
+      </div>
+    </header>
+
+    <section id="summary-cards" class="kpi-grid" sse-swap="summary" hx-swap="innerHTML">
+      {{template "summary" .Summary}}
+    </section>
+
+    <section class="charts-grid">
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>Market Prices</h2>
+            <p class="card-sub" id="ticker-strip">Waiting for market ticks...</p>
+          </div>
+          <div class="btn-group" id="symbol-selector" role="group" aria-label="Symbol filter">
+            <button type="button" class="seg-btn active" data-symbol="ALL">All (%)</button>
+            <button type="button" class="seg-btn" data-symbol="BTCUSDT">BTCUSDT</button>
+            <button type="button" class="seg-btn" data-symbol="ETHUSDT">ETHUSDT</button>
+            <button type="button" class="seg-btn" data-symbol="SOLUSDT">SOLUSDT</button>
+          </div>
+        </div>
+        <div id="price-chart" class="chart-box"></div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>Portfolio PnL</h2>
+            <p class="card-sub">Realized (settled) + Unrealized (mark-to-market)</p>
+          </div>
+        </div>
+        <div id="pnl-chart" class="chart-box"></div>
+      </article>
+    </section>
+
+    <section class="tables-grid">
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>Positions</h2>
+            <p class="card-sub">Streamed from <code>PositionUpdated</code> + <code>data/position.db</code></p>
+          </div>
+        </div>
+        <div id="positions-container" sse-swap="positions" hx-swap="innerHTML">
+          {{template "positions" .Positions}}
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>In-Flight Orders</h2>
+            <p class="card-sub">Streamed from <code>data/risk.db</code> (<code>in_flight_orders</code>)</p>
+          </div>
+        </div>
+        <div id="orders-container" sse-swap="in-flight-orders" hx-swap="innerHTML">
+          {{template "in-flight-orders" .InFlight}}
+        </div>
+      </article>
+    </section>
+  </div>
+</body>
+</html>

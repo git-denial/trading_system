@@ -1,0 +1,118 @@
+{{define "summary"}}
+<div class="kpi-card">
+  <span class="kpi-label">Total PnL</span>
+  <strong class="kpi-value {{.TotalSign}}">{{.TotalPnL}}</strong>
+  <span class="kpi-foot">Realized + Unrealized</span>
+</div>
+<div class="kpi-card">
+  <span class="kpi-label">Realized PnL</span>
+  <strong class="kpi-value {{.RealizedSign}}">{{.TotalRealizedPnL}}</strong>
+  <span class="kpi-foot">{{.OpenSymbols}} active symbol(s)</span>
+</div>
+<div class="kpi-card">
+  <span class="kpi-label">Unrealized PnL</span>
+  <strong class="kpi-value {{.UnrealizedSign}}">{{.TotalUnrealizedPnL}}</strong>
+  <span class="kpi-foot">Mark-to-market</span>
+</div>
+<div class="kpi-card">
+  <span class="kpi-label">In-Flight Orders</span>
+  <strong class="kpi-value">{{.InFlightCount}}</strong>
+  <span class="kpi-foot">{{.ReservedCount}} RESERVED &middot; {{.SubmittedCount}} SUBMITTED</span>
+</div>
+<div class="kpi-card">
+  <span class="kpi-label">System Health</span>
+  <div class="status-row">
+    <span class="badge {{if .BrokerConnected}}ok{{else}}warn{{end}}">AMQP: {{if .BrokerConnected}}LIVE{{else}}RETRY{{end}}</span>
+    <span class="badge {{if .PosDBReady}}ok{{else}}muted{{end}}">pos.db</span>
+    <span class="badge {{if .RiskDBReady}}ok{{else}}muted{{end}}">risk.db</span>
+  </div>
+  <span class="kpi-foot">Updated {{.LastUpdated}}</span>
+</div>
+{{end}}
+
+{{define "positions"}}
+{{if not .DBReady}}
+<div class="empty-state">Waiting for <code>data/position.db</code> or <code>PositionUpdated</code> events...</div>
+{{else if not .Rows}}
+<div class="empty-state">No positions yet. Waiting for the first order fill.</div>
+{{else}}
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Symbol</th>
+        <th>Side</th>
+        <th class="num">Qty</th>
+        <th class="num">Avg Entry</th>
+        <th class="num">Last Price</th>
+        <th class="num">Unrealized</th>
+        <th class="num">Realized</th>
+        <th class="num">Total PnL</th>
+        <th>Limit ({{.MaxPosition}})</th>
+        <th class="num">Updated</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Rows}}
+      <tr>
+        <td class="mono strong">{{.Symbol}}</td>
+        <td><span class="side-tag {{.SideClass}}">{{.Side}}</span></td>
+        <td class="num mono">{{.Quantity}}</td>
+        <td class="num mono">{{.Average}}</td>
+        <td class="num mono">{{.LastPrice}}</td>
+        <td class="num mono {{.UnrealizedSign}}">{{.UnrealizedPnL}}</td>
+        <td class="num mono {{.RealizedSign}}">{{.RealizedPnL}}</td>
+        <td class="num mono strong {{.TotalSign}}">{{.TotalPnL}}</td>
+        <td>
+          <div class="util-cell">
+            <div class="util-track">
+              <div class="util-fill {{if .NearLimit}}danger{{end}}" style="width: {{.UtilBarWidth}}%"></div>
+            </div>
+            <span class="mono muted">{{.UtilPct}}</span>
+          </div>
+        </td>
+        <td class="num mono muted">{{.UpdatedTime}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}
+{{end}}
+
+{{define "in-flight-orders"}}
+{{if not .DBReady}}
+<div class="empty-state">Waiting for <code>data/risk.db</code>...</div>
+{{else if not .Rows}}
+<div class="empty-state">No in-flight reservations (0 RESERVED, 0 SUBMITTED).</div>
+{{else}}
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Order ID</th>
+        <th>Symbol</th>
+        <th>Side</th>
+        <th class="num">Qty</th>
+        <th>Status</th>
+        <th class="num">Age</th>
+        <th class="num">Created</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Rows}}
+      <tr>
+        <td class="mono" title="{{.OrderID}}">{{.ShortOrderID}}&hellip;</td>
+        <td class="mono strong">{{.Symbol}}</td>
+        <td><span class="side-tag {{if eq .Side "BUY"}}long{{else}}short{{end}}">{{.Side}}</span></td>
+        <td class="num mono">{{.Quantity}}</td>
+        <td><span class="status-tag {{if eq .Status "RESERVED"}}reserved{{else}}submitted{{end}}">{{.Status}}</span></td>
+        <td class="num mono">{{.Age}}</td>
+        <td class="num mono muted">{{.CreatedTime}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}
+{{end}}
