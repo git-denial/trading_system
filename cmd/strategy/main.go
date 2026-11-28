@@ -82,12 +82,17 @@ func main() {
 
 		log.Printf("[Trace: %s] Received %s: price=%s volume=%s", env.TraceID, tick.Symbol, tick.Price.StringFixed(2), tick.Volume.StringFixed(4))
 
-		// THE DECISION: price against the rolling mean-reversion band.
-		// Above the band -> SELL strength; below -> BUY the dip; inside -> wait.
-		signal, fire := engine.Observe(tick.Symbol, tick.Price)
+		// THE DECISION — two phases, because publishing can fail and the
+		// broker requeues the tick for redelivery:
+		//
+		//   Evaluate is PURE — a redelivered tick is evaluated against the
+		//   identical window and fires the identical signal, so the retry
+		//   is exact. Record runs only when the tick's outcome is final,
+		//   so a requeued tick is never counted twice in the rolling mean.
+		signal, fire := engine.Evaluate(tick.Symbol, tick.Price)
 		if !fire {
-			// Inside the band: nothing to trade. Mark the tick seen so a
-			// redelivery cannot observe it into the window twice.
+			// Inside the band: nothing to trade, outcome final.
+			engine.Record(tick.Symbol, tick.Price)
 			deduplicator.Set(tickKey)
 			_ = message.Ack(false)
 			continue
@@ -108,6 +113,9 @@ func main() {
 		body, err := events.Wrap(events.EventTypeOrderIntent, env.TraceID, intent)
 		if err != nil {
 			log.Printf("Failed to wrap order intent: %v", err)
+			// Poison payload: dropped, never redelivered. The price itself
+			// is real market data, so it still counts in the window.
+			engine.Record(tick.Symbol, tick.Price)
 			_ = message.Nack(false, false)
 			continue
 		}
@@ -121,7 +129,10 @@ func main() {
 			body,
 		); err != nil {
 			log.Printf("Failed to publish intent: %v", err)
-			// Requeue because publishing failed.
+			// Requeue: the broker will redeliver this tick. Do NOT
+			// Record it and do NOT mark it seen — the retry must
+			// re-evaluate it against the unchanged window and
+			// re-fire the identical signal.
 			if err := message.Nack(false, true); err != nil {
 				log.Printf("Failed to nack message: %v", err)
 			}
@@ -129,6 +140,8 @@ func main() {
 			continue
 		}
 
+		// Published: the tick's outcome is final.
+		engine.Record(tick.Symbol, tick.Price)
 		deduplicator.Set(tickKey)
 		_ = message.Ack(false)
 	}

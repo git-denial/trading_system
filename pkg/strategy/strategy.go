@@ -10,10 +10,32 @@
 // the rest of the pipeline (risk's signed projected-position check,
 // position's flip accounting) was built to handle.
 //
-// The engine is pure in-memory math over the observed stream: no broker,
-// no storage, no clock. On restart it simply re-learns from new ticks
-// (warmup observations before the first signal). It is not safe for
-// concurrent use — drive it from the consuming goroutine.
+// # Processing protocol
+//
+// Ticks are processed in two phases, because a signal must be published
+// before its tick counts as processed — and publishing can fail, which
+// requeues the tick for redelivery:
+//
+//	signal, fire := engine.Evaluate(symbol, price) // pure: mutates nothing
+//	... attempt to publish the intent (may fail) ...
+//	engine.Record(symbol, price)                   // only once the outcome is final
+//
+// Evaluate never mutates state, so a redelivered tick is evaluated
+// against the identical window and fires the identical signal — the
+// retry is exact. Recording eagerly instead (observe-then-publish) would
+// insert the same price into the rolling window once per redelivery:
+// each copy drags the mean toward that price, the measured deviation
+// shrinks, and once it falls inside the band the redelivered tick is
+// silently consumed without ever producing an intent.
+//
+// Call Record exactly once per tick that will NOT be seen again (no
+// signal fired, intent published, or message dropped as poison), and
+// never for a tick that may be redelivered (publish failed → requeue).
+//
+// The engine is pure in-memory math: no broker, no storage, no clock.
+// On restart it re-learns from new ticks (warmup observations before
+// the first signal). It is not safe for concurrent use — drive it from
+// the consuming goroutine.
 package strategy
 
 import (
@@ -33,7 +55,7 @@ type Signal struct {
 // symbol's recent prices.
 type Engine struct {
 	window int             // prices retained per symbol
-	warmup int             // observations required before any signal
+	warmup int             // observations (recorded + candidate) required before any signal
 	band   decimal.Decimal // fractional band around the mean (0.005 = 0.5%)
 	qty    decimal.Decimal // fixed quantity per signal
 
@@ -63,26 +85,24 @@ func New(window, warmup int, band, qty decimal.Decimal) *Engine {
 	}
 }
 
-// Observe feeds one price into the symbol's rolling window and evaluates
-// the band. It returns (Signal, true) when the price breaks the band,
-// otherwise (Signal{}, false). The window state is updated even when no
-// signal fires — every observed tick counts.
-func (e *Engine) Observe(symbol string, price decimal.Decimal) (Signal, bool) {
-	window := append(e.prices[symbol], price)
-	if len(window) > e.window {
-		window = window[1:]
-	}
-	e.prices[symbol] = window
-
-	if len(window) < e.warmup {
+// Evaluate computes the signal a price would fire against the symbol's
+// current rolling window — as if the price had been recorded — WITHOUT
+// touching state. It is deterministic: evaluating the same price twice
+// with no intervening Record returns the identical result, which is what
+// makes a redelivered tick (publish failed, message requeued) retry
+// exactly instead of double-counting in the window.
+func (e *Engine) Evaluate(symbol string, price decimal.Decimal) (Signal, bool) {
+	hist := e.prices[symbol]
+	n := len(hist) + 1 // the window as it would be with this price recorded
+	if n < e.warmup {
 		return Signal{}, false
 	}
 
-	sum := decimal.Zero
-	for _, p := range window {
+	sum := price
+	for _, p := range hist {
 		sum = sum.Add(p)
 	}
-	mean := sum.Div(decimal.NewFromInt(int64(len(window))))
+	mean := sum.Div(decimal.NewFromInt(int64(n)))
 	if !mean.IsPositive() {
 		return Signal{}, false // degenerate feed; nothing sensible to trade
 	}
@@ -100,7 +120,7 @@ func (e *Engine) Observe(symbol string, price decimal.Decimal) (Signal, bool) {
 			Side:     "SELL",
 			Quantity: e.qty,
 			Reason: fmt.Sprintf("%s %s is %s%% above the %d-tick mean %s (band %s%%)",
-				symbol, price.StringFixed(2), dev, len(window), mean.StringFixed(2), bandPct),
+				symbol, price.StringFixed(2), dev, n, mean.StringFixed(2), bandPct),
 		}, true
 	case price.LessThan(lower):
 		dev := mean.Sub(price).Div(mean).Mul(decimal.NewFromInt(100)).StringFixed(2)
@@ -108,8 +128,20 @@ func (e *Engine) Observe(symbol string, price decimal.Decimal) (Signal, bool) {
 			Side:     "BUY",
 			Quantity: e.qty,
 			Reason: fmt.Sprintf("%s %s is %s%% below the %d-tick mean %s (band %s%%)",
-				symbol, price.StringFixed(2), dev, len(window), mean.StringFixed(2), bandPct),
+				symbol, price.StringFixed(2), dev, n, mean.StringFixed(2), bandPct),
 		}, true
 	}
 	return Signal{}, false
+}
+
+// Record appends the price to the symbol's rolling window, evicting the
+// oldest price once the window is full. Call it exactly once per
+// processed tick, only after that tick's outcome is final — see the
+// package comment for the protocol.
+func (e *Engine) Record(symbol string, price decimal.Decimal) {
+	w := append(e.prices[symbol], price)
+	if len(w) > e.window {
+		w = w[1:]
+	}
+	e.prices[symbol] = w
 }
