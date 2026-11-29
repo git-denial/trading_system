@@ -116,7 +116,8 @@ func (s *RiskStore) ApproveAndReserve(
 		return 0, nil, fmt.Errorf("intents inbox check: %w", err)
 	}
 
-	// 2. Position-limit check against persisted state (settled + reserved).
+	// 2. Position-limit check against persisted state: worst case on the
+	//    candidate's side (settled + same-side in-flight + candidate).
 	projected, err := projectedPositionTx(ctx, tx, intent.Symbol, intent.Side, intent.Quantity)
 	if err != nil {
 		return 0, nil, err
@@ -264,8 +265,12 @@ func (s *RiskStore) ReapStale(ctx context.Context, reservedMaxAge, submittedMaxA
 	return res.RowsAffected()
 }
 
-// projectedPositionTx computes settled + reserved + candidate for a
-// symbol, summing in Go with exact decimals (never let SQLite coerce
+// projectedPositionTx computes the worst-case settled position on the
+// candidate's side: settled + every in-flight order on the SAME side +
+// the candidate. Opposing in-flight orders are deliberately ignored —
+// fills are not atomic, so any subset of the in-flight book can land
+// (or never land), and an opposing order must never be assumed to
+// offset. Summing in Go with exact decimals (never let SQLite coerce
 // TEXT decimals to REAL).
 func projectedPositionTx(ctx context.Context, tx *sql.Tx, symbol, side string, qty decimal.Decimal) (decimal.Decimal, error) {
 	net := decimal.Zero
@@ -295,13 +300,16 @@ func projectedPositionTx(ctx context.Context, tx *sql.Tx, symbol, side string, q
 		if err := rows.Scan(&rside, &rqty); err != nil {
 			return net, fmt.Errorf("scan in-flight: %w", err)
 		}
+		if rside != side {
+			continue // opposing side: cannot be assumed to offset
+		}
 		v, cerr := textDecimal(rqty)
 		if cerr != nil {
 			return net, cerr
 		}
-		if rside == "BUY" {
+		if side == "BUY" {
 			net = net.Add(v)
-		} else if rside == "SELL" {
+		} else { // "SELL" — ValidateOrder ran at ingress
 			net = net.Sub(v)
 		}
 	}
