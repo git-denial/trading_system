@@ -18,7 +18,7 @@ type RiskDecision int
 
 const (
 	DecisionApproved  RiskDecision = iota // reservation committed; caller publishes the order
-	DecisionRejected                      // projected position would breach the limit; nothing persisted
+	DecisionRejected                      // order would push its own side past the limit; nothing persisted
 	DecisionDuplicate                     // intent already evaluated; stored order returned for replay
 )
 
@@ -94,6 +94,14 @@ func (s *RiskStore) ApproveAndReserve(
 	order events.OrderCreated,
 	maxPosition decimal.Decimal,
 ) (RiskDecision, *events.OrderCreated, error) {
+	// Defense-in-depth: ingress already validated the side
+	// (events.ValidateOrder accepts exactly BUY/SELL); refusing
+	// anything else here keeps the projection's sign handling and
+	// the directional bound below from ever disagreeing on an
+	// unexpected side (direct callers bypass the ingress check).
+	if intent.Side != "BUY" && intent.Side != "SELL" {
+		return 0, nil, fmt.Errorf("approve intent %s: unknown side %q", intent.ID, intent.Side)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, nil, fmt.Errorf("begin approve tx: %w", err)
@@ -122,7 +130,19 @@ func (s *RiskStore) ApproveAndReserve(
 	if err != nil {
 		return 0, nil, err
 	}
-	if projected.Abs().GreaterThan(maxPosition) {
+	// Directional bound: an order may not push its own side past the
+	// limit, but a book that is already beyond it (reap race — a fill
+	// that settled after its reservation was deleted) must still be
+	// able to trade back toward the limit. An Abs() check here
+	// rejects every fixed-size clip in both directions and locks the
+	// symbol out of recovery.
+	var breached bool
+	if intent.Side == "BUY" {
+		breached = projected.GreaterThan(maxPosition)
+	} else { // "SELL" — the guard above pinned the side
+		breached = projected.LessThan(maxPosition.Neg())
+	}
+	if breached {
 		return DecisionRejected, nil, nil
 	}
 
@@ -309,7 +329,7 @@ func projectedPositionTx(ctx context.Context, tx *sql.Tx, symbol, side string, q
 		}
 		if side == "BUY" {
 			net = net.Add(v)
-		} else { // "SELL" — ValidateOrder ran at ingress
+		} else { // "SELL" — side pinned by the guard in ApproveAndReserve
 			net = net.Sub(v)
 		}
 	}
