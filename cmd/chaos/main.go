@@ -7,7 +7,8 @@
 //	I1  both services saw exactly the same fills (transactional inboxes)
 //	I2  both services computed the same net positions per symbol
 //	I3  settled positions never breach the position limit
-//	I4  no reservation is left in RESERVED state after the dust settles
+//	I4  no reservation is left RESERVED or SUBMITTED after the dust
+//	    settles — a submitted order must fill once execution is back
 //	I5  no state-bearing queue is left with stranded messages
 //
 // Scenarios (see -list):
@@ -312,7 +313,7 @@ func scCrashExecution(h *harness) {
 		return
 	}
 	h.sleep(h.cfg.recovery)
-	h.note("a settled position below the limit is expected here: an order killed between submit and fill never fills (its reservation is reaped after 5 min)")
+	h.note("an order killed between submit and fill is not lost: it was never Acked, so the broker requeues it and execution refills it after the restart (same deterministic execution id) — SUBMITTED residue at the final check is a lost fill, not an expectation")
 }
 
 func scCrashAll(h *harness) {
@@ -330,7 +331,7 @@ func scCrashAll(h *harness) {
 		return
 	}
 	h.sleep(h.cfg.recovery)
-	h.note("a settled position below the limit is expected here: orders killed between submit and fill never fill")
+	h.note("orders killed mid-flight are requeued (never Acked) and fill once execution restarts — nothing is expected to be lost; SUBMITTED residue at the final check is a lost fill, not an expectation")
 }
 
 func scReplay(h *harness) {

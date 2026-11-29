@@ -195,9 +195,17 @@ func runDBChecks(posPath, riskPath string, maxPosition decimal.Decimal) []CheckR
 			fmt.Sprintf("all positions within |qty| <= %s", maxPosition)})
 	}
 
-	// I4: reservations — nothing left RESERVED; SUBMITTED residue is
-	// informational (an order killed between submit and fill never fills;
-	// its reservation is reaped after 5 minutes).
+	// I4: reservations — nothing left RESERVED or SUBMITTED. RESERVED
+	// means an approval whose order never reached execution; SUBMITTED
+	// means an order that reached execution but never settled. Execution
+	// Acks an order only after its fill is broker-confirmed, so an order
+	// killed mid-flight is requeued by the durable queue and fills after
+	// the restart — and the drain's restart sweeps give it every chance.
+	// Once every state queue is empty, a SUBMITTED row therefore means
+	// the fill was lost, dropped as poison, or mis-keyed: exactly the
+	// lost-fill regression this suite exists to catch, and the only
+	// check that catches it (a fill lost to BOTH services leaves
+	// I1/I2/I3/I5 clean).
 	reserved, submitted, err := reservationCounts(riskPath)
 	if err != nil {
 		out = append(out, CheckResult{"reservations", Fail, err.Error()})
@@ -211,10 +219,10 @@ func runDBChecks(posPath, riskPath string, maxPosition decimal.Decimal) []CheckR
 		}
 		switch {
 		case submitted > 0:
-			out = append(out, CheckResult{"submitted residue", Info,
-				fmt.Sprintf("%d SUBMITTED order(s) never filled (execution died mid-order; reaped after 5 min)", submitted)})
+			out = append(out, CheckResult{"submitted residue", Fail,
+				fmt.Sprintf("%d SUBMITTED order(s) never settled — with the state queues empty, the fill was lost, dropped as poison, or mis-keyed (a killed order requeues and refills after restart)", submitted)})
 		default:
-			out = append(out, CheckResult{"submitted residue", Pass, "no orphaned SUBMITTED orders"})
+			out = append(out, CheckResult{"submitted residue", Pass, "every submitted order settled"})
 		}
 	}
 

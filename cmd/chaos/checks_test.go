@@ -176,7 +176,10 @@ func TestChecksDetectStuckReservation(t *testing.T) {
 		t.Errorf("reservations drained = %s (%s), want FAIL — RESERVED residue must be flagged", c.Status, c.Detail)
 	}
 
-	// Once submitted, the residue is informational, not a failure.
+	// Once submitted, the RESERVED check passes — but a SUBMITTED order
+	// that never settled is a lost fill: killed orders requeue (never
+	// Acked) and refill after restart, so with the queues drained such a
+	// row can only mean the fill was lost, dropped or mis-keyed.
 	if _, err := rs.MarkSubmitted(context.Background(), order.OrderID); err != nil {
 		t.Fatalf("mark submitted: %v", err)
 	}
@@ -184,8 +187,8 @@ func TestChecksDetectStuckReservation(t *testing.T) {
 	if c := find(t, checks, "reservations drained"); c.Status != Pass {
 		t.Errorf("reservations drained = %s (%s), want PASS after submit", c.Status, c.Detail)
 	}
-	if c := find(t, checks, "submitted residue"); c.Status != Info {
-		t.Errorf("submitted residue = %s (%s), want INFO", c.Status, c.Detail)
+	if c := find(t, checks, "submitted residue"); c.Status != Fail {
+		t.Errorf("submitted residue = %s (%s), want FAIL — a never-settled SUBMITTED order is a lost fill", c.Status, c.Detail)
 	}
 }
 
