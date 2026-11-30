@@ -20,8 +20,10 @@
 //	crash-execution SIGKILL execution mid-stream, restart
 //	crash-all       SIGKILL everything at once, restart all
 //	replay          re-publish an already-applied fill; must be ignored
+//	long-outage     execution down past the OrderCreated TTL: expired
+//	                orders dead-letter and release reservations
 //
-// Each scenario starts from a virgin state (runs ./bin/reset), captures
+// Each scenario starts from a virgin state (runs ./bin/reset --recreate), captures
 // service logs under chaos-logs/, and ends with a drain-and-check phase.
 // Exit code 0 = every scenario passed.
 //
@@ -231,6 +233,7 @@ func scenarioTable() []scenario {
 		{"crash-execution", "SIGKILL the execution engine mid-stream, restart it", scCrashExecution},
 		{"crash-all", "SIGKILL all five services at once, restart all", scCrashAll},
 		{"replay", "re-publish an already-applied fill; the inbox must ignore it", scReplay},
+		{"long-outage", "execution down longer than the OrderCreated TTL — expired orders dead-letter and release reservations; the limit must hold on recovery", scLongOutage},
 	}
 }
 
@@ -343,6 +346,56 @@ func scReplay(h *harness) {
 		return
 	}
 	h.replayProbe()
+}
+
+// scLongOutage pins the outage-minting bug (reproduced in Task 13:
+// settled 0.18, four 0.01 approvals across two reap cycles, recovery
+// settled 0.22 vs the 0.2 limit). Execution stays down LONGER than the
+// OrderCreated TTL, so queued orders expire and the broker dead-letters
+// them while risk is still up; each dead-letter releases exactly its
+// own reservation — capacity re-opens only for orders that are
+// provably dead. On recovery the surviving orders fill; the settled
+// book must still respect the limit (I3) and no reservation may
+// remain (I4). The pre-TTL build (age-based reaper) FAILED this
+// scenario: every 30s reap cycle minted a fresh limit's worth of
+// approvals, and recovery settled past the limit.
+func scLongOutage(h *harness) {
+	h.startAll()
+	if !h.waitReadyAll() {
+		return
+	}
+	if !h.sleep(h.cfg.soak) {
+		return
+	}
+	h.fault("execution")
+
+	// The outage must outlive the TTL; -quick cannot shrink it (the
+	// expiry is physics, not a timing knob). The 20s margin lets the
+	// backlog from early in the outage expire and dead-letter before
+	// execution returns.
+	outage := time.Duration(constants.OrderCreatedTTLMillis)*time.Millisecond + 20*time.Second
+	h.notef("execution outage %s (OrderCreated TTL %s): queued orders expire and dead-letter while risk keeps approving",
+		outage, time.Duration(constants.OrderCreatedTTLMillis)*time.Millisecond)
+	h.sleep(outage)
+
+	h.start("execution")
+	if !h.waitReadyAll() {
+		return
+	}
+	h.sleep(h.cfg.recovery)
+	h.note("orders whose TTL lapsed during the outage were dead-lettered and their reservations released; the orders still live when execution returned filled normally")
+
+	// Vacuous-pass guard: the scenario only proves something if
+	// dead-letters actually happened.
+	if n, err := releasedCount(constants.DBPathRisk); err == nil {
+		if n == 0 {
+			h.cur.Checks = append(h.cur.Checks, CheckResult{"ttl dead-letters", Fail,
+				"no reservation was released via dead-letter — nothing expired during the outage (strategy quiet or TTL not enforced); the scenario verified nothing"})
+		} else {
+			h.cur.Checks = append(h.cur.Checks, CheckResult{"ttl dead-letters", Pass,
+				fmt.Sprintf("%d expired order(s) dead-lettered and released during the outage", n)})
+		}
+	}
 }
 
 // ---- reporting ------------------------------------------------------------

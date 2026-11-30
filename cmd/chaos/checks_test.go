@@ -192,6 +192,42 @@ func TestChecksDetectStuckReservation(t *testing.T) {
 	}
 }
 
+// TestReleasedCountSeesDeadLetterReleases pins the helper the
+// long-outage scenario uses as its vacuous-pass guard: releases land
+// in the audit table exactly once, duplicates do not double-count.
+func TestReleasedCountSeesDeadLetterReleases(t *testing.T) {
+	dir := t.TempDir()
+	posPath, riskPath := filepath.Join(dir, "position.db"), filepath.Join(dir, "risk.db")
+	_, rs := openStores(t, posPath, riskPath)
+
+	n, err := releasedCount(riskPath)
+	if err != nil || n != 0 {
+		t.Fatalf("releasedCount on a fresh store = %d, %v; want 0", n, err)
+	}
+
+	intent := events.OrderIntent{ID: uuid.NewString(), Symbol: "BTCUSDT", Side: "BUY",
+		Quantity: decimal.RequireFromString("0.01"), Price: decimal.RequireFromString("65000"), Time: 1}
+	order := events.OrderCreated{OrderID: uuid.NewString(), Symbol: "BTCUSDT", Side: "BUY",
+		Quantity: decimal.RequireFromString("0.01"), Price: decimal.RequireFromString("65000"), Time: 1}
+	if _, _, err := rs.ApproveAndReserve(context.Background(), intent, order, maxPos); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+
+	released, err := rs.ReleaseReservation(context.Background(), order.OrderID)
+	if err != nil || !released {
+		t.Fatalf("release = %v, %v; want released", released, err)
+	}
+	// Redelivered dead-letter: no-op, no second marker.
+	if released, err := rs.ReleaseReservation(context.Background(), order.OrderID); err != nil || released {
+		t.Fatalf("duplicate release = %v, %v; want no-op", released, err)
+	}
+
+	n, err = releasedCount(riskPath)
+	if err != nil || n != 1 {
+		t.Fatalf("releasedCount after one release = %d, %v; want 1", n, err)
+	}
+}
+
 func TestSnapshotSummaryStable(t *testing.T) {
 	dir := t.TempDir()
 	ps, rs := openStores(t, filepath.Join(dir, "position.db"), filepath.Join(dir, "risk.db"))

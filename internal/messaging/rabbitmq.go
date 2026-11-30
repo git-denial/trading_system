@@ -3,6 +3,7 @@ package messaging
 import (
 	"fmt"
 	"context"
+	"strconv"
 	"time"
 	"trading-system/constants"
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -92,22 +93,56 @@ func (r *RabbitMQ) PublishPersistent(
 	routingKey string,
 	body []byte,
 ) error {
+	return r.publishConfirmed(ch, exchange, routingKey, amqp.Publishing{
+		DeliveryMode: amqp.Persistent,
+		ContentType:  "application/json",
+		Body:         body,
+	})
+}
+
+// PublishPersistentWithTTL is PublishPersistent with a per-message
+// TTL: if the message is not delivered to a consumer within
+// ttlMillis, the broker expires it — and, when the target queue has
+// a dead-letter exchange configured, dead-letters it there. Zero or
+// negative ttlMillis publishes without an expiration.
+func (r *RabbitMQ) PublishPersistentWithTTL(
+	ch *amqp.Channel,
+	exchange string,
+	routingKey string,
+	body []byte,
+	ttlMillis int64,
+) error {
+	pub := amqp.Publishing{
+		DeliveryMode: amqp.Persistent,
+		ContentType:  "application/json",
+		Body:         body,
+	}
+	if ttlMillis > 0 {
+		pub.Expiration = strconv.FormatInt(ttlMillis, 10)
+	}
+	return r.publishConfirmed(ch, exchange, routingKey, pub)
+}
+
+// publishConfirmed publishes and blocks until the broker confirms
+// (or a 5-second timeout for RabbitMQ to flush to disk): a publish
+// only means durable once the confirm lands.
+func (r *RabbitMQ) publishConfirmed(
+	ch *amqp.Channel,
+	exchange string,
+	routingKey string,
+	pub amqp.Publishing,
+) error {
 	deferredConfirm, err := ch.PublishWithDeferredConfirm(
 		exchange,
 		routingKey,
 		false,
 		false,
-		amqp.Publishing{
-			DeliveryMode: amqp.Persistent,
-			ContentType:  "application/json",
-			Body:         body,
-		},
+		pub,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to publish: %w", err)
 	}
 
-	// 5-second timeout for RabbitMQ to flush to disk
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

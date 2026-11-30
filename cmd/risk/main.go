@@ -22,14 +22,19 @@ import (
 var (
         MaxOrderQuantity = decimal.RequireFromString("1.0")
         MaxNotionalValue = decimal.RequireFromString("50000.0")
+        // Position limit comes from constants so the chaos harness checks the
+        // same number this engine enforces.
         MaxPositionQuantity = decimal.RequireFromString(constants.MaxPositionQuantity)
 )
 
-const (
-        reapInterval    = 10 * time.Second
-        reservedMaxAge  = 30 * time.Second
-        submittedMaxAge = 5 * time.Minute
-)
+// Reservation lifecycle policy: every published OrderCreated carries a
+// per-message TTL (constants.OrderCreatedTTLMillis). The broker
+// dead-letters it when the TTL lapses (execution down, backlog) or when
+// execution drops it as poison, and the dead-letter worker releases the
+// reservation. There is deliberately no age-based reaper: age is not a
+// signal of death — a queued order is buffered, not lost — and deleting
+// reservations by age re-opens capacity while their orders are still
+// live in execution.orders, minting limit breaches during outages.
 
 func main() {
         ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -67,6 +72,12 @@ func main() {
         }
         defer lifecycleCh.Close()
 
+        deadLetterCh, err := rabbit.Channel()
+        if err != nil {
+                log.Fatalf("Failed to open dead-letter channel: %v", err)
+        }
+        defer deadLetterCh.Close()
+
         var wg sync.WaitGroup
 
         // WORKER 1: order intent evaluator (owns orderCh)
@@ -83,15 +94,16 @@ func main() {
                 runOrderLifecycleWorker(ctx, rabbit, lifecycleCh, store)
         }()
 
-        // WORKER 3: reservation reaper (no AMQP channel; shares the *sql.DB,
-        // which MaxOpenConns(1) serializes against the other workers)
+        // WORKER 3: dead-letter consumer — releases reservations for orders
+        // the broker proved dead (TTL expiry, poison-drop). Shares the
+        // *sql.DB; MaxOpenConns(1) serializes against the other workers.
         wg.Add(1)
         go func() {
                 defer wg.Done()
-                runReaper(ctx, store)
+                runDeadLetterWorker(ctx, rabbit, deadLetterCh, store)
         }()
 
-        log.Println("Risk engine started: intent worker, lifecycle worker, reservation reaper.")
+        log.Println("Risk engine started: intent worker, lifecycle worker, dead-letter worker.")
         <-ctx.Done()
         log.Println("Shutdown signal received. Waiting for workers to finish...")
         wg.Wait()
@@ -165,6 +177,10 @@ func handleIntent(
                 return
         }
 
+        // Deterministic OrderID: re-evaluating the same intent (crash before
+        // publish, redelivery) converges on the SAME order instead of minting
+        // a second one. Execution derives its ExecutionID from the OrderID the
+        // same way, so the whole pipeline is convergent under replay.
         order := events.OrderCreated{
                 OrderID:  uuid.NewSHA1(uuid.NameSpaceURL, []byte("order:"+intent.ID)).String(),
                 SignalID: intent.SignalID,
@@ -213,11 +229,16 @@ func handleIntent(
                 return
         }
 
-        if err := rabbit.PublishPersistent(
+        // The TTL is the reservation's lease on life: if execution cannot
+        // take the order within it, the broker dead-letters it and the
+        // dead-letter worker releases the reservation — capacity returns
+        // only when the order is provably dead, never while it is queued.
+        if err := rabbit.PublishPersistentWithTTL(
                 ch,
                 constants.ExchangeOrders,
                 constants.RoutingKeyOrderCreated+order.Symbol,
                 body,
+                constants.OrderCreatedTTLMillis,
         ); err != nil {
                 // Do NOT release: the reservation and outbox row are committed, and
                 // the redelivery replays the stored order from the inbox.
@@ -275,7 +296,7 @@ func handleLifecycle(ctx context.Context, store *storage.RiskStore, msg amqp.Del
                         return
                 }
                 if !found {
-                        log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] SUBMITTED (ExecID: %s) — no live reservation (already filled or reaped)",
+                        log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] SUBMITTED (ExecID: %s) — no live reservation (already filled or released via dead-letter)",
                                 env.TraceID, submitted.OrderID, submitted.ExecutionID)
                 } else {
                         log.Printf("[Trace: %s] [Risk-Lifecycle] Order [%s] confirmed SUBMITTED at exchange (ExecID: %s)",
@@ -319,22 +340,72 @@ func handleLifecycle(ctx context.Context, store *storage.RiskStore, msg amqp.Del
         }
 }
 
-func runReaper(ctx context.Context, store *storage.RiskStore) {
-        ticker := time.NewTicker(reapInterval)
-        defer ticker.Stop()
+func runDeadLetterWorker(ctx context.Context, rabbit *messaging.RabbitMQ, ch *amqp.Channel, store *storage.RiskStore) {
+        messages, err := rabbit.ConsumeWithQoS(ch, constants.QueueExecutionDeadLetters, 10)
+        if err != nil {
+                log.Printf("Dead-letter worker error: %v", err)
+                return
+        }
+
         for {
                 select {
                 case <-ctx.Done():
                         return
-                case <-ticker.C:
-                        n, err := store.ReapStale(ctx, reservedMaxAge, submittedMaxAge)
-                        if err != nil {
-                                log.Printf("[Risk-Reaper] Failed to reap stale reservations: %v", err)
-                                continue
+                case msg, ok := <-messages:
+                        if !ok {
+                                log.Println("Dead-letter worker: channel closed (connection lost). Stopping.")
+                                return
                         }
-                        if n > 0 {
-                                log.Printf("[Risk-Reaper] Released %d stale reservation(s).", n)
-                        }
+                        handleDeadLetter(ctx, store, msg)
                 }
         }
+}
+
+// handleDeadLetter consumes the ORIGINAL OrderCreated bytes the broker
+// dead-lettered from execution.orders: TTL expiry (the order never got
+// executed in time — execution down or backlog) or execution's
+// poison-drop. Either way the order can never fill, so its reservation
+// is released. Risk encoded this payload itself, so a decode failure
+// should be impossible; if it happens anyway the message is dropped
+// as unrecoverable garbage — never redelivered.
+func handleDeadLetter(ctx context.Context, store *storage.RiskStore, msg amqp.Delivery) {
+        env, err := events.Unwrap(msg.Body)
+        if err != nil {
+                log.Printf("Failed to unwrap dead-letter: %v", err)
+                _ = msg.Nack(false, false)
+                return
+        }
+
+        if env.EventType != events.EventTypeOrderCreated {
+                // The dead-letter queue is fed exclusively by execution.orders;
+                // anything else is unexpected but carries no releaseable order.
+                log.Printf("[Trace: %s] [Risk-DeadLetter] Unexpected event type %q — discarding", env.TraceID, env.EventType)
+                _ = msg.Ack(false)
+                return
+        }
+
+        var order events.OrderCreated
+        if err := env.Unpack(&order); err != nil {
+                // Risk minted this payload; failing to decode our own bytes
+                // means it is unrecoverable garbage — drop, never redeliver.
+                log.Printf("[Trace: %s] [Risk-DeadLetter] Malformed OrderCreated: %v", env.TraceID, err)
+                _ = msg.Nack(false, false)
+                return
+        }
+
+        released, err := store.ReleaseReservation(ctx, order.OrderID)
+        if err != nil {
+                log.Printf("[Trace: %s] [Risk-DeadLetter] Store error on order [%s], requeueing: %v",
+                        env.TraceID, order.OrderID, err)
+                _ = msg.Nack(false, true)
+                return
+        }
+        if released {
+                log.Printf("[Trace: %s] [Risk-DeadLetter] Order [%s] dead-lettered (expired or poison) — reservation released",
+                        env.TraceID, order.OrderID)
+        } else {
+                log.Printf("[Trace: %s] [Risk-DeadLetter] Dead-letter for order [%s] with no live reservation (already filled or released) — ignoring",
+                        env.TraceID, order.OrderID)
+        }
+        _ = msg.Ack(false)
 }

@@ -40,7 +40,12 @@ const (
 	statusSubmitted = "SUBMITTED"
 )
 
-
+// RiskStore is the risk engine's persistent state: intent inbox (which
+// doubles as the outbox for approved orders), fill inbox, settled
+// positions and in-flight reservations. There is deliberately no
+// in-memory copy — every decision is made against this store, inside
+// a transaction, so a restart cannot under-count positions and approve
+// orders that breach the limit.
 type RiskStore struct {
 	db *sql.DB
 }
@@ -69,6 +74,10 @@ func NewRiskStore(db *sql.DB) (*RiskStore, error) {
 			status     TEXT NOT NULL,
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS released_orders (
+			order_id    TEXT PRIMARY KEY,
+			released_at INTEGER NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_in_flight_symbol ON in_flight_orders(symbol)`,
 	} {
@@ -243,8 +252,9 @@ func (s *RiskStore) ApplyFill(ctx context.Context, fill events.OrderFilled) (boo
 		return false, fmt.Errorf("upsert position %s: %w", fill.Symbol, err)
 	}
 
-	// Release the reservation (no-op if it was reaped or never existed —
-	// the fill still settles; the reconciler surfaces such disagreements).
+	// Release the reservation (no-op if it was already released via
+	// dead-letter or never existed — the fill still settles; the
+	// reconciler surfaces such disagreements).
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM in_flight_orders WHERE order_id = ?`, fill.OrderID,
 	); err != nil {
@@ -264,25 +274,56 @@ func (s *RiskStore) ApplyFill(ctx context.Context, fill events.OrderFilled) (boo
 	return true, nil
 }
 
-// ReapStale releases reservations that have been stuck too long: RESERVED
-// orders that never reached SUBMITTED (publish lost, execution down) and
-// SUBMITTED orders that never filled (execution died mid-flight).
-// Releasing re-opens position capacity. Trade-off: if such an order fills
-// after being reaped, the fill settles without ever having had a live
-// reservation — the reconciler surfaces that disagreement.
-func (s *RiskStore) ReapStale(ctx context.Context, reservedMaxAge, submittedMaxAge time.Duration) (int64, error) {
-	now := time.Now().UnixMilli()
-	res, err := s.db.ExecContext(ctx, `
-		DELETE FROM in_flight_orders
-		WHERE (status = ? AND updated_at < ?)
-		   OR (status = ? AND updated_at < ?)`,
-		statusReserved, now-reservedMaxAge.Milliseconds(),
-		statusSubmitted, now-submittedMaxAge.Milliseconds(),
+// ReleaseReservation retires a reservation whose order will never
+// fill: the broker dead-lettered its OrderCreated — the TTL lapsed
+// (execution down, backlog) or execution dropped it as poison. The
+// reservation row and an audit marker go in one transaction, so the
+// marker can never claim a release that did not happen (the chaos
+// suite counts it to prove dead-letters were processed).
+//
+// This is the ONLY way a reservation leaves the book besides its
+// order's fill. There is deliberately no age-based reaper: a queued
+// order is buffered, not dead, and deleting reservations by age
+// re-opens capacity while their orders are still live — during an
+// execution outage every reap cycle minted another limit's worth of
+// approvals, and recovery settled past the limit.
+//
+// Idempotent: a redelivered dead-letter for an order that already
+// filled or was already released removes nothing and returns false —
+// the caller Acks either way.
+func (s *RiskStore) ReleaseReservation(ctx context.Context, orderID string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin release tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM in_flight_orders WHERE order_id = ?`, orderID,
 	)
 	if err != nil {
- 		return 0, fmt.Errorf("reap stale reservations: %w", err)
+		return false, fmt.Errorf("release reservation %s: %w", orderID, err)
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("release reservation %s (rows): %w", orderID, err)
+	}
+	if n == 0 {
+		// Already filled or already released — nothing to do.
+		return false, nil
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO released_orders (order_id, released_at) VALUES (?, ?)`,
+		orderID, time.Now().UnixMilli(),
+	); err != nil {
+		return false, fmt.Errorf("record release %s: %w", orderID, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit release: %w", err)
+	}
+	return true, nil
 }
 
 // projectedPositionTx computes the worst-case settled position on the
@@ -296,7 +337,9 @@ func projectedPositionTx(ctx context.Context, tx *sql.Tx, symbol, side string, q
 	net := decimal.Zero
 
 	var q string
-	err := tx.QueryRowContext(ctx, `SELECT quantity FROM positions WHERE symbol = ?`, symbol,).Scan(&q)
+	err := tx.QueryRowContext(ctx,
+		`SELECT quantity FROM positions WHERE symbol = ?`, symbol,
+	).Scan(&q)
 	switch {
 	case err == nil:
 		v, cerr := textDecimal(q)

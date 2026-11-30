@@ -30,18 +30,21 @@ var serviceNames = []string{"market-data", "strategy", "risk", "execution", "pos
 var queuesOwnedBy = map[string][]string{
 	"market-data": {},
 	"strategy":    {constants.QueueStrategyMarketData},
-	"risk":        {constants.QueueRiskIntents, constants.QueueRiskOrderLifecycle},
+	"risk":        {constants.QueueRiskIntents, constants.QueueRiskOrderLifecycle, constants.QueueExecutionDeadLetters},
 	"execution":   {constants.QueueExecutionOrders},
 	"position":    {constants.QueuePositionFills},
 }
 
 // stateQueues carry events that mutate persistent state; residue there
-// after a drain means an event was never processed.
+// after a drain means an event was never processed. The dead-letter
+// queue belongs here too: an unconsumed dead-letter is a reservation
+// that was never released.
 var stateQueues = []string{
 	constants.QueueRiskIntents,
 	constants.QueueRiskOrderLifecycle,
 	constants.QueueExecutionOrders,
 	constants.QueuePositionFills,
+	constants.QueueExecutionDeadLetters,
 }
 
 // harness owns the service processes, logs and broker handle for one run.
@@ -134,8 +137,11 @@ func (h *harness) runScenario(sc scenario) ScenarioResult {
 		}
 	}()
 
-	// Virgin state for every scenario.
-	if err := h.runTool("reset", "./bin/reset"); err != nil {
+	// Virgin state for every scenario. --recreate (delete the queues,
+	// not just purge them): queue arguments cannot change on a live
+	// queue, so topology changes (the dead-letter arguments) take
+	// effect without any manual migration step.
+	if err := h.runTool("reset", "./bin/reset", "--recreate"); err != nil {
 		res.Verdict = Fail
 		res.Checks = append(res.Checks, CheckResult{"reset", Fail, err.Error()})
 		return finish(res, started)
@@ -354,10 +360,10 @@ func (h *harness) abort(err error) {
 }
 
 // runTool runs one of our own binaries (reset, setup) with output captured.
-func (h *harness) runTool(name, bin string) error {
+func (h *harness) runTool(name, bin string, args ...string) error {
 	ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin).CombinedOutput()
+	out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
 	logPath := filepath.Join(h.scenDir, name+".log")
 	_ = os.WriteFile(logPath, out, 0o644)
 	if err != nil {

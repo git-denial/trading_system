@@ -23,6 +23,17 @@ const (
         QueueExecutionOrders    = "execution.orders"
         QueuePositionFills      = "position.fills"
 
+        // Dead-lettering. Every OrderCreated risk publishes carries a
+        // per-message TTL (OrderCreatedTTLMillis). Whatever
+        // execution.orders refuses — TTL expiry (execution down, backlog)
+        // or a poison-drop — the broker dead-letters into
+        // QueueExecutionDeadLetters, which the risk engine consumes to
+        // release those orders' reservations: the only way a reservation
+        // leaves the book besides its order's fill.
+        ExchangeDeadLetter        = "dead.letters"
+        QueueExecutionDeadLetters = "execution.orders.dead"
+        OrderCreatedTTLMillis     int64 = 60000
+
         // SQLite state files. One file per service — never share a file
         // between processes (single-writer ownership is a design rule, not a
         // preference). OpenDB creates the parent directory if needed.

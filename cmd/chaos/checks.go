@@ -175,10 +175,12 @@ func runDBChecks(posPath, riskPath string, maxPosition decimal.Decimal) []CheckR
 	}
 
 	// I3: position limit — settled positions respect the risk limit.
-	// NOTE: if an execution outage outlived reservedMaxAge (30s), a reaped
-	// reservation's late fill can push the settled position past the limit
-	// by design (documented trade-off in RiskStore.ReapStale). Default
-	// scenarios keep downtime under 30s, so a breach here is a real bug.
+	// This is a hard invariant: a reservation can leave the book only
+	// through its order's fill (which settles the same quantity 1:1) or
+	// through a broker dead-letter (the order is provably expired or
+	// poison-dropped and can never fill). Capacity can no longer be
+	// minted while live orders sit in queues, so any breach is
+	// unconditionally a bug.
 	var breaches []string
 	for _, sym := range sorted {
 		q := snap.riskQty[sym]
@@ -188,8 +190,7 @@ func runDBChecks(posPath, riskPath string, maxPosition decimal.Decimal) []CheckR
 	}
 	if len(breaches) > 0 {
 		out = append(out, CheckResult{"position limit", Fail,
-			"settled position exceeds limit: " + joinAll(breaches, "; ") +
-				" — expected only if an execution outage exceeded 30s (reap race)"})
+			"settled position exceeds limit: " + joinAll(breaches, "; ")})
 	} else {
 		out = append(out, CheckResult{"position limit", Pass,
 			fmt.Sprintf("all positions within |qty| <= %s", maxPosition)})
@@ -279,6 +280,23 @@ func reservationCounts(riskPath string) (reserved, submitted int, err error) {
 		}
 	}
 	return reserved, submitted, rows.Err()
+}
+
+// releasedCount reads the risk engine's dead-letter audit trail — how
+// many reservations were released because the broker proved their
+// orders dead. The long-outage scenario requires it to be non-zero:
+// zero means nothing expired and the scenario verified nothing.
+func releasedCount(riskPath string) (int, error) {
+	db, err := storage.OpenReadOnly(riskPath)
+	if err != nil {
+		return 0, fmt.Errorf("open %s: %w", riskPath, err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM released_orders`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("read released_orders: %w", err)
+	}
+	return n, nil
 }
 
 func setDiff(a, b map[string]bool) []string {
