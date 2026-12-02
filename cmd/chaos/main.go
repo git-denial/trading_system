@@ -22,6 +22,9 @@
 //	replay          re-publish an already-applied fill; must be ignored
 //	long-outage     execution down past the OrderCreated TTL: expired
 //	                orders dead-letter and release reservations
+//	stuck-submitted an order confirmed SUBMITTED, never filled, whose TTL
+//	                then lapses: the deferred-release worker must retire
+//	                the stuck SUBMITTED reservation after the grace
 //
 // Each scenario starts from a virgin state (runs ./bin/reset --recreate), captures
 // service logs under chaos-logs/, and ends with a drain-and-check phase.
@@ -51,6 +54,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"trading-system/constants"
+	"trading-system/internal/storage"
 )
 
 // Status of a single check or a whole scenario.
@@ -234,6 +238,7 @@ func scenarioTable() []scenario {
 		{"crash-all", "SIGKILL all five services at once, restart all", scCrashAll},
 		{"replay", "re-publish an already-applied fill; the inbox must ignore it", scReplay},
 		{"long-outage", "execution down longer than the OrderCreated TTL — expired orders dead-letter and release reservations; the limit must hold on recovery", scLongOutage},
+		{"stuck-submitted", "an order confirmed SUBMITTED, never filled, past its TTL — the deferred-release worker must retire the stuck reservation (the audit's until-reset edge)", scStuckSubmitted},
 	}
 }
 
@@ -387,14 +392,105 @@ func scLongOutage(h *harness) {
 
 	// Vacuous-pass guard: the scenario only proves something if
 	// dead-letters actually happened.
-	if n, err := releasedCount(constants.DBPathRisk); err == nil {
+	if expired, deferred, err := releasedReasonCounts(constants.DBPathRisk); err == nil {
+		n := expired + deferred
 		if n == 0 {
 			h.cur.Checks = append(h.cur.Checks, CheckResult{"ttl dead-letters", Fail,
 				"no reservation was released via dead-letter — nothing expired during the outage (strategy quiet or TTL not enforced); the scenario verified nothing"})
 		} else {
 			h.cur.Checks = append(h.cur.Checks, CheckResult{"ttl dead-letters", Pass,
-				fmt.Sprintf("%d expired order(s) dead-lettered and released during the outage", n)})
+				fmt.Sprintf("%d expired order(s) dead-lettered and released during the outage (%d still-RESERVED immediately, %d stuck-SUBMITTED deferred)", n, expired, deferred)})
 		}
+	}
+}
+
+// scStuckSubmitted pins the round-3 audit's fail-closed edge: an
+// execution killed between its confirmed OrderSubmitted and its
+// OrderFilled, past the order's TTL, used to leave a SUBMITTED
+// reservation stuck until reset — nothing deleted the row (no
+// reaper by design; only the fill and the dead-letter release,
+// and the fill provably never existed).
+//
+// The crash window cannot be caught by a random SIGKILL (it is
+// microseconds wide), so the scenario stages it deterministically:
+// the harness drives one real intent through the real risk
+// pipeline (approve, reserve, publish OrderCreated with the real
+// TTL), then stands in for the crashed execution by publishing
+// exactly the OrderSubmitted it confirmed — and nothing else. The
+// real OrderCreated copy sits unconsumed in execution.orders
+// (execution stays down), so its TTL lapses on the broker exactly
+// as an unacked crash requeue would: the dead-letter arrives
+// against a live SUBMITTED row.
+//
+// Trading continues around it the whole time, so the barrier
+// gate is proven under continuous lifecycle traffic — a
+// queue-depth drain-gate starves here forever (it can never
+// observe the queue twice-quiet 250ms apart), which is the
+// starvation half of the audit's second gate bug.
+//
+// The pre-fix build fails this scenario's own check (the row
+// stays SUBMITTED forever) and I4's "submitted residue" at the
+// epilogue.
+func scStuckSubmitted(h *harness) {
+	h.start("market-data", "strategy", "risk", "position")
+	if !h.waitReady("market-data", "strategy", "risk", "position") {
+		return
+	}
+	if !h.sleep(h.cfg.soak) {
+		return
+	}
+
+	orderID, ok := h.injectSubmittedNeverFill()
+	if !ok {
+		return
+	}
+
+	// The copy expires (TTL), the dead-letter parks the release
+	// (barrier + SUBMITTED refusal), the deferred-release worker
+	// retires it after the grace — all while trading continues.
+	// -quick cannot shrink the TTL (expiry is physics, not a
+	// timing knob).
+	wait := time.Duration(constants.OrderCreatedTTLMillis)*time.Millisecond +
+		time.Duration(constants.SubmittedReleaseGraceMillis)*time.Millisecond +
+		4*time.Duration(constants.DeferredReleaseScanMillis)*time.Millisecond +
+		2*time.Second
+	h.notef("order %s: waiting %s (TTL %s + grace %s + scans + slack) for the deferred release",
+		orderID, wait,
+		time.Duration(constants.OrderCreatedTTLMillis)*time.Millisecond,
+		time.Duration(constants.SubmittedReleaseGraceMillis)*time.Millisecond)
+	if !h.sleep(wait) {
+		return
+	}
+
+	// The injection is deterministic, so no vacuous-pass guard: an
+	// unretired row here is a bug in the deferred release, not a
+	// missed crash window.
+	if status, found, err := reservationStatus(constants.DBPathRisk, orderID); err != nil {
+		h.cur.Checks = append(h.cur.Checks, CheckResult{"stuck row retired", Fail,
+			"cannot inspect the risk db: " + err.Error()})
+	} else if found {
+		h.cur.Checks = append(h.cur.Checks, CheckResult{"stuck row retired", Fail,
+			fmt.Sprintf("order %s is still in flight as %s after TTL+grace — the deferred release did not retire it (the audit's until-reset edge)", orderID, status)})
+	} else if reason, rfound, rerr := releaseReason(constants.DBPathRisk, orderID); rerr != nil {
+		h.cur.Checks = append(h.cur.Checks, CheckResult{"stuck row retired", Fail,
+			"cannot inspect the release marker: " + rerr.Error()})
+	} else if !rfound || reason != storage.ReleaseReasonExpiredSubmitted {
+		h.cur.Checks = append(h.cur.Checks, CheckResult{"stuck row retired", Fail,
+			fmt.Sprintf("order %s left the book without the deferred-release marker (reason %q, found %v)", orderID, reason, rfound)})
+	} else {
+		h.cur.Checks = append(h.cur.Checks, CheckResult{"stuck row retired", Pass,
+			fmt.Sprintf("order %s: SUBMITTED-never-filled reservation released after the grace (reason %s), under continuous trading", orderID, reason)})
+	}
+
+	// Execution returns: the surviving backlog fills normally and
+	// the epilogue's I1-I5 must all hold — including I4's "submitted
+	// residue", which the pre-fix build failed on exactly this row.
+	h.start("execution")
+	if !h.waitReadyAll() {
+		return
+	}
+	if !h.sleep(h.cfg.recovery) {
+		return
 	}
 }
 

@@ -37,7 +37,8 @@ func (pos *Position) ApplyFill(side string, qty, price decimal.Decimal) (pnl dec
 	}
 
 	// 2. INCREASING: Long + BUY or Short + SELL
-	isIncreasing := (pos.Quantity.GreaterThan(decimal.Zero) && side == "BUY") || (pos.Quantity.LessThan(decimal.Zero) && side == "SELL")
+	isIncreasing := (pos.Quantity.GreaterThan(decimal.Zero) && side == "BUY") ||
+		(pos.Quantity.LessThan(decimal.Zero) && side == "SELL")
 	if isIncreasing {
 		currentAbs := pos.Quantity.Abs()
 		totalCost := currentAbs.Mul(pos.Average).Add(qty.Mul(price))

@@ -63,21 +63,29 @@ func TestApproveAndReserveAndReplay(t *testing.T) {
 	store := openTestRiskStore(t)
 	max := decimal.RequireFromString("0.2")
 
-	// 1. First evaluation of i1 approves and reserves.
-	decision, _, err := store.ApproveAndReserve(ctx, testIntent("i1", "BUY", "0.1", "65000"), testOrder("ord-1", "BUY", "0.1", "65000"), max)
+	// 1. First evaluation of i1 approves and reserves; the committed
+	//    order carries attempt 1.
+	decision, committed, err := store.ApproveAndReserve(ctx, testIntent("i1", "BUY", "0.1", "65000"), testOrder("ord-1", "BUY", "0.1", "65000"), max)
 	if err != nil || decision != DecisionApproved {
 		t.Fatalf("first evaluation = %v, %v; want APPROVED", decision, err)
+	}
+	if committed == nil || committed.OrderID != "ord-1" || committed.Attempt != 1 {
+		t.Fatalf("committed order = %+v; want ord-1 attempt 1", committed)
 	}
 
 	// 2. Re-evaluating the same intent replays the stored order — even if
 	//    the caller minted a different OrderID this time (crash scenario:
-	//    committed, never published, redelivered).
+	//    committed, never published, redelivered) — with its attempt
+	//    bumped for the re-publish.
 	decision, stored, err := store.ApproveAndReserve(ctx, testIntent("i1", "BUY", "0.1", "65000"), testOrder("ord-CHANGED", "BUY", "0.1", "65000"), max)
 	if err != nil || decision != DecisionDuplicate {
 		t.Fatalf("re-evaluation = %v, %v; want DUPLICATE", decision, err)
 	}
 	if stored == nil || stored.OrderID != "ord-1" {
 		t.Fatalf("stored order = %+v, want ord-1", stored)
+	}
+	if stored.Attempt != 2 {
+		t.Fatalf("replayed attempt = %d; want 2 (bumped for the re-publish)", stored.Attempt)
 	}
 
 	// 3. Projected breach: 0.1 reserved + 0.15 candidate = 0.25 > 0.2.
@@ -210,7 +218,8 @@ func TestReservationsSurviveAge(t *testing.T) {
 
 // TestReleaseReservation pins the dead-letter release contract: exactly
 // the dead order's reservation goes, the audit marker is written once, a
-// redelivered dead-letter no-ops, and the freed capacity is real.
+// redelivered dead-letter no-ops, and the freed capacity is real — while
+// a SUBMITTED reservation (its fill may still be queued) is refused.
 func TestReleaseReservation(t *testing.T) {
 	ctx := context.Background()
 	store := openTestRiskStore(t)
@@ -234,9 +243,9 @@ func TestReleaseReservation(t *testing.T) {
 
 	// The broker dead-letters ord-r1 (TTL expiry). Release: row gone,
 	// marker written, capacity for exactly one more clip.
-	released, err := store.ReleaseReservation(ctx, "ord-r1")
-	if err != nil || !released {
-		t.Fatalf("release ord-r1 = %v, %v; want released", released, err)
+	outcome, err := store.ReleaseReservation(ctx, "ord-r1", 1)
+	if err != nil || outcome != ReleaseReleased {
+		t.Fatalf("release ord-r1 = %v, %v; want released", outcome, err)
 	}
 	if d, _, err := store.ApproveAndReserve(ctx, testIntent("r4", "BUY", "0.01", "65000"), testOrder("ord-r4", "BUY", "0.01", "65000"), max); err != nil || d != DecisionApproved {
 		t.Fatalf("post-release approval = %v, %v; want APPROVED (the dead order's capacity returned)", d, err)
@@ -246,14 +255,38 @@ func TestReleaseReservation(t *testing.T) {
 	}
 
 	// Redelivered dead-letter for the same order: no-op, no second marker.
-	released, err = store.ReleaseReservation(ctx, "ord-r1")
-	if err != nil || released {
-		t.Fatalf("duplicate release = %v, %v; want no-op", released, err)
+	outcome, err = store.ReleaseReservation(ctx, "ord-r1", 1)
+	if err != nil || outcome != ReleaseNoMatch {
+		t.Fatalf("duplicate release = %v, %v; want no-op", outcome, err)
 	}
 	// Dead-letter for an order that never existed: no-op.
-	released, err = store.ReleaseReservation(ctx, "ord-never")
-	if err != nil || released {
-		t.Fatalf("unknown-order release = %v, %v; want no-op", released, err)
+	outcome, err = store.ReleaseReservation(ctx, "ord-never", 1)
+	if err != nil || outcome != ReleaseNoMatch {
+		t.Fatalf("unknown-order release = %v, %v; want no-op", outcome, err)
+	}
+
+	// execution consumed ord-r2's order (OrderSubmitted observed) before
+	// an unacked crash re-queued and expired it: its confirmed OrderFilled
+	// may still be queued in risk.orders — the dead-letter must NOT free
+	// the capacity. Only the fill releases the reservation.
+	if found, err := store.MarkSubmitted(ctx, "ord-r2"); err != nil || !found {
+		t.Fatalf("mark submitted ord-r2 = %v, %v; want found", found, err)
+	}
+	outcome, err = store.ReleaseReservation(ctx, "ord-r2", 1)
+	if err != nil || outcome != ReleaseSubmitted {
+		t.Fatalf("release of SUBMITTED ord-r2 = %v, %v; want SUBMITTED refusal", outcome, err)
+	}
+	if d, _, err := store.ApproveAndReserve(ctx, testIntent("r6", "BUY", "0.01", "65000"), testOrder("ord-r6", "BUY", "0.01", "65000"), max); err != nil || d != DecisionRejected {
+		t.Fatalf("post-refusal approval = %v, %v; want REJECTED (SUBMITTED reservation kept)", d, err)
+	}
+	// The fill eventually lands: applied once, reservation released by
+	// its fill — and the redelivered dead-letter is now a no-op.
+	if applied, err := store.ApplyFill(ctx, testExecFill("ord-r2", "x-r2", "BUY", "0.01", "65000")); err != nil || !applied {
+		t.Fatalf("settle ord-r2 = %v, %v; want applied", applied, err)
+	}
+	outcome, err = store.ReleaseReservation(ctx, "ord-r2", 1)
+	if err != nil || outcome != ReleaseNoMatch {
+		t.Fatalf("post-fill dead-letter = %v, %v; want no-op", outcome, err)
 	}
 
 	var markers int
@@ -264,8 +297,11 @@ func TestReleaseReservation(t *testing.T) {
 		t.Fatalf("released_orders has %d row(s); want exactly 1", markers)
 	}
 
-	// A defensive fill for a released order still settles — the broker
-	// guarantees delivery XOR expiry, but ApplyFill must not depend on it.
+	// A defensive fill for a released order still settles — delivery XOR
+	// expiry does not hold under unacked-crash semantics (a re-queued,
+	// past-TTL message dead-letters even though its fill was already
+	// published and confirmed), so ApplyFill must not depend on a live
+	// reservation.
 	if applied, err := store.ApplyFill(ctx, testExecFill("ord-r1", "x-r1", "BUY", "0.01", "65000")); err != nil || !applied {
 		t.Fatalf("defensive fill = %v, %v; want applied", applied, err)
 	}

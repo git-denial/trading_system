@@ -15,6 +15,11 @@ const (
 	EventTypeOrderSubmitted  = "order.submitted"
 	EventTypeOrderFilled     = "order.filled"
 	EventTypePositionUpdated = "position.updated"
+
+	// EventTypeBarrier is a risk-internal control message: the dead-letter
+	// and deferred-release gates round-trip one through the lifecycle queue
+	// to prove it quiescent before releasing a reservation.
+	EventTypeBarrier = "lifecycle.barrier"
 )
 
 

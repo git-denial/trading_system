@@ -192,17 +192,18 @@ func TestChecksDetectStuckReservation(t *testing.T) {
 	}
 }
 
-// TestReleasedCountSeesDeadLetterReleases pins the helper the
+// TestReleasedCountsSeeDeadLetterReleases pins the helpers the
 // long-outage scenario uses as its vacuous-pass guard: releases land
-// in the audit table exactly once, duplicates do not double-count.
-func TestReleasedCountSeesDeadLetterReleases(t *testing.T) {
+// in the audit table exactly once, duplicates do not double-count,
+// and the two release paths are told apart by their reasons.
+func TestReleasedCountsSeeDeadLetterReleases(t *testing.T) {
 	dir := t.TempDir()
 	posPath, riskPath := filepath.Join(dir, "position.db"), filepath.Join(dir, "risk.db")
 	_, rs := openStores(t, posPath, riskPath)
 
-	n, err := releasedCount(riskPath)
-	if err != nil || n != 0 {
-		t.Fatalf("releasedCount on a fresh store = %d, %v; want 0", n, err)
+	expired, deferred, err := releasedReasonCounts(riskPath)
+	if err != nil || expired != 0 || deferred != 0 {
+		t.Fatalf("releasedReasonCounts on a fresh store = %d/%d, %v; want 0/0", expired, deferred, err)
 	}
 
 	intent := events.OrderIntent{ID: uuid.NewString(), Symbol: "BTCUSDT", Side: "BUY",
@@ -213,18 +214,95 @@ func TestReleasedCountSeesDeadLetterReleases(t *testing.T) {
 		t.Fatalf("approve: %v", err)
 	}
 
-	released, err := rs.ReleaseReservation(context.Background(), order.OrderID)
-	if err != nil || !released {
-		t.Fatalf("release = %v, %v; want released", released, err)
+	outcome, err := rs.ReleaseReservation(context.Background(), order.OrderID, 1)
+	if err != nil || outcome != storage.ReleaseReleased {
+		t.Fatalf("release = %v, %v; want released", outcome, err)
 	}
 	// Redelivered dead-letter: no-op, no second marker.
-	if released, err := rs.ReleaseReservation(context.Background(), order.OrderID); err != nil || released {
-		t.Fatalf("duplicate release = %v, %v; want no-op", released, err)
+	if outcome, err := rs.ReleaseReservation(context.Background(), order.OrderID, 1); err != nil || outcome != storage.ReleaseNoMatch {
+		t.Fatalf("duplicate release = %v, %v; want no-op", outcome, err)
 	}
 
-	n, err = releasedCount(riskPath)
-	if err != nil || n != 1 {
-		t.Fatalf("releasedCount after one release = %d, %v; want 1", n, err)
+	expired, deferred, err = releasedReasonCounts(riskPath)
+	if err != nil || expired != 1 || deferred != 0 {
+		t.Fatalf("releasedReasonCounts after one release = %d/%d, %v; want 1/0", expired, deferred, err)
+	}
+}
+
+// TestReleasedReasonCountsSplitByPath pins the split the
+// stuck-submitted scenario relies on: an immediate dead-letter release
+// of a still-RESERVED order records "expired", while the deferred
+// release of a stuck SUBMITTED order records "expired-submitted" —
+// only the latter proves the audit's stuck-SUBMITTED edge actually
+// recovered. The per-order helpers must report exactly that.
+func TestReleasedReasonCountsSplitByPath(t *testing.T) {
+	dir := t.TempDir()
+	posPath, riskPath := filepath.Join(dir, "position.db"), filepath.Join(dir, "risk.db")
+	_, rs := openStores(t, posPath, riskPath)
+	ctx := context.Background()
+
+	mk := func(suffix string) (events.OrderIntent, events.OrderCreated) {
+		id := uuid.NewString()
+		return events.OrderIntent{ID: id, Symbol: "BTCUSDT", Side: "BUY",
+				Quantity: decimal.RequireFromString("0.01"), Price: decimal.RequireFromString("65000"), Time: 1},
+			events.OrderCreated{OrderID: "order-" + suffix, Symbol: "BTCUSDT", Side: "BUY",
+				Quantity: decimal.RequireFromString("0.01"), Price: decimal.RequireFromString("65000"), Time: 1}
+	}
+
+	// Path 1: plain TTL dead-letter of a RESERVED order.
+	intentA, orderA := mk("a")
+	if _, _, err := rs.ApproveAndReserve(ctx, intentA, orderA, maxPos); err != nil {
+		t.Fatalf("approve a: %v", err)
+	}
+	if outcome, err := rs.ReleaseReservation(ctx, orderA.OrderID, 1); err != nil || outcome != storage.ReleaseReleased {
+		t.Fatalf("release a = %v, %v; want released", outcome, err)
+	}
+
+	// Path 2: the stuck-SUBMITTED edge — the refusal parks, the deferred
+	// release retires it after the grace.
+	intentB, orderB := mk("b")
+	if _, _, err := rs.ApproveAndReserve(ctx, intentB, orderB, maxPos); err != nil {
+		t.Fatalf("approve b: %v", err)
+	}
+	if found, err := rs.MarkSubmitted(ctx, orderB.OrderID); err != nil || !found {
+		t.Fatalf("mark submitted b = %v, %v; want found", found, err)
+	}
+	if outcome, err := rs.ReleaseReservation(ctx, orderB.OrderID, 1); err != nil || outcome != storage.ReleaseSubmitted {
+		t.Fatalf("release of SUBMITTED b = %v, %v; want SUBMITTED refusal", outcome, err)
+	}
+	if err := rs.DeferSubmittedRelease(ctx, orderB.OrderID, 1, time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("park b: %v", err)
+	}
+	if outcome, err := rs.ReleaseSubmittedReservation(ctx, orderB.OrderID, 1); err != nil || outcome != storage.ReleaseReleased {
+		t.Fatalf("deferred release b = %v, %v; want released", outcome, err)
+	}
+
+	expired, deferred, err := releasedReasonCounts(riskPath)
+	if err != nil || expired != 1 || deferred != 1 {
+		t.Fatalf("releasedReasonCounts = %d/%d, %v; want 1/1 (one per path)", expired, deferred, err)
+	}
+
+	// Per-order views: both rows gone, both markers under their own reason.
+	for _, tc := range []struct {
+		orderID, reason string
+	}{
+		{orderA.OrderID, storage.ReleaseReasonExpired},
+		{orderB.OrderID, storage.ReleaseReasonExpiredSubmitted},
+	} {
+		if status, found, err := reservationStatus(riskPath, tc.orderID); err != nil || found {
+			t.Fatalf("reservationStatus(%s) = %q, %v, %v; want not found", tc.orderID, status, found, err)
+		}
+		if reason, found, err := releaseReason(riskPath, tc.orderID); err != nil || !found || reason != tc.reason {
+			t.Fatalf("releaseReason(%s) = %q, %v, %v; want %q", tc.orderID, reason, found, err, tc.reason)
+		}
+	}
+
+	// An order that never existed: not found, not an error.
+	if status, found, err := reservationStatus(riskPath, "order-never"); err != nil || found || status != "" {
+		t.Fatalf("reservationStatus(unknown) = %q, %v, %v; want not found", status, found, err)
+	}
+	if reason, found, err := releaseReason(riskPath, "order-never"); err != nil || found || reason != "" {
+		t.Fatalf("releaseReason(unknown) = %q, %v, %v; want not found", reason, found, err)
 	}
 }
 

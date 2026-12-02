@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
 	"trading-system/constants"
@@ -718,6 +719,118 @@ func (h *harness) replayProbe() {
 		h.cur.Checks = append(h.cur.Checks, CheckResult{"replay idempotency", Pass,
 			fmt.Sprintf("duplicate fill %s ignored by both services (inboxes still %d/%d)",
 				execID, after.FillsPos, after.FillsRisk)})
+	}
+}
+
+// injectSubmittedNeverFill deterministically stages the crash window
+// the stuck-submitted scenario pins: one real intent through the
+// real risk pipeline (approve, reserve, publish OrderCreated with
+// the real TTL), then the harness stands in for an execution that
+// confirmed its OrderSubmitted and died before the fill — it
+// publishes exactly that OrderSubmitted and nothing else. The real
+// OrderCreated copy sits unconsumed in execution.orders (execution
+// is down in that scenario), so its TTL expires it on the broker
+// exactly as an unacked crash requeue would.
+//
+// The deterministic OrderID/ExecutionID derivations match risk's
+// and execution's own (uuid.NewSHA1 over the stable namespaces), so
+// the rows and the audit trail name the same order the real
+// pipeline would have.
+func (h *harness) injectSubmittedNeverFill() (string, bool) {
+	// Trade like the replay probe: reduce the current BTCUSDT book, so
+	// the reservation never breaches the limit on either side.
+	side := "SELL"
+	if snap, err := readSnapshot(constants.DBPathPosition, constants.DBPathRisk); err == nil {
+		if q, ok := snap.riskQty["BTCUSDT"]; ok && q.IsNegative() {
+			side = "BUY"
+		}
+	}
+
+	intentID := fmt.Sprintf("chaos-stuck-%d", h.rng.Int63())
+	orderID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("order:"+intentID)).String()
+	intent := events.OrderIntent{
+		ID:       intentID,
+		SignalID: "chaos-stuck-submitted",
+		Symbol:   "BTCUSDT",
+		Side:     side,
+		Quantity: decimal.RequireFromString("0.01"),
+		Price:    decimal.RequireFromString("65000"),
+		Time:     time.Now().UnixMilli(),
+	}
+	body, err := events.Wrap(events.EventTypeOrderIntent, "chaos-stuck", intent)
+	if err != nil {
+		h.abort(err)
+		return "", false
+	}
+
+	publish := func(routingKey string, body []byte) error {
+		ch, err := h.broker.Channel()
+		if err != nil {
+			return err
+		}
+		defer ch.Close()
+		return h.broker.Publish(ch, constants.ExchangeOrders, routingKey, body)
+	}
+
+	if err := publish(constants.RoutingKeyOrderIntent+intent.Symbol, body); err != nil {
+		h.abort(fmt.Errorf("stuck-submitted intent publish: %w", err))
+		return "", false
+	}
+
+	// The real pipeline must reserve it — every step here is
+	// deterministic, so a miss is a bug, loudly named.
+	if !h.waitOrderStatus(orderID, "RESERVED") {
+		return "", false
+	}
+
+	// The crashed execution's confirmed OrderSubmitted — same bytes
+	// execution publishes, same deterministic ExecutionID — and
+	// nothing else: no fill exists.
+	submitted := events.OrderSubmitted{
+		OrderID:     orderID,
+		ExecutionID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("execution:"+orderID)).String(),
+		Symbol:      intent.Symbol,
+		Time:        time.Now().UnixMilli(),
+	}
+	sbody, err := events.Wrap(events.EventTypeOrderSubmitted, "chaos-stuck", submitted)
+	if err != nil {
+		h.abort(err)
+		return "", false
+	}
+	if err := publish(constants.RoutingKeyOrderSubmitted+intent.Symbol, sbody); err != nil {
+		h.abort(fmt.Errorf("stuck-submitted OrderSubmitted publish: %w", err))
+		return "", false
+	}
+
+	if !h.waitOrderStatus(orderID, "SUBMITTED") {
+		return "", false
+	}
+	h.notef("stuck-submitted: order %s (%s 0.01) is SUBMITTED with no fill in flight", orderID, side)
+	return orderID, true
+}
+
+// waitOrderStatus polls the risk db until the order's in-flight
+// row shows the wanted status, failing the scenario loudly if
+// the real pipeline does not deliver it within 10s.
+func (h *harness) waitOrderStatus(orderID, want string) bool {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status, found, err := reservationStatus(constants.DBPathRisk, orderID)
+		if err != nil {
+			h.abort(fmt.Errorf("stuck-submitted status poll for %s: %w", orderID, err))
+			return false
+		}
+		if found && status == want {
+			return true
+		}
+		if time.Now().After(deadline) {
+			h.abort(fmt.Errorf("stuck-submitted: order %s never became %s within 10s (found=%v status=%q) — the real pipeline did not process the injected event",
+				orderID, want, found, status))
+			return false
+		}
+		if !h.sleepInner(300 * time.Millisecond) {
+			return false
+		}
 	}
 }
 

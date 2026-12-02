@@ -1,6 +1,8 @@
 package main
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -282,21 +284,77 @@ func reservationCounts(riskPath string) (reserved, submitted int, err error) {
 	return reserved, submitted, rows.Err()
 }
 
-// releasedCount reads the risk engine's dead-letter audit trail — how
-// many reservations were released because the broker proved their
-// orders dead. The long-outage scenario requires it to be non-zero:
-// zero means nothing expired and the scenario verified nothing.
-func releasedCount(riskPath string) (int, error) {
+// releasedReasonCounts reads the risk engine's dead-letter audit
+// trail, split by release reason: "expired" is the immediate
+// dead-letter release of a still-RESERVED order; "expired-submitted"
+// is the deferred-release worker retiring a SUBMITTED order whose fill
+// provably never landed. Only the latter proves the audit's
+// stuck-SUBMITTED edge actually recovered, so the scenarios count the
+// two paths separately. The long-outage scenario requires their total
+// to be non-zero: zero means nothing expired and the scenario verified
+// nothing.
+func releasedReasonCounts(riskPath string) (expired, expiredSubmitted int, err error) {
 	db, err := storage.OpenReadOnly(riskPath)
 	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", riskPath, err)
+		return 0, 0, fmt.Errorf("open %s: %w", riskPath, err)
 	}
 	defer db.Close()
-	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM released_orders`).Scan(&n); err != nil {
-		return 0, fmt.Errorf("read released_orders: %w", err)
+	rows, err := db.Query(`SELECT reason, COUNT(*) FROM released_orders GROUP BY reason`)
+	if err != nil {
+		return 0, 0, fmt.Errorf("read released_orders: %w", err)
 	}
-	return n, nil
+	defer rows.Close()
+	for rows.Next() {
+		var reason string
+		var n int
+		if err := rows.Scan(&reason, &n); err != nil {
+			return 0, 0, err
+		}
+		switch reason {
+		case storage.ReleaseReasonExpired:
+			expired = n
+		case storage.ReleaseReasonExpiredSubmitted:
+			expiredSubmitted = n
+		}
+	}
+	return expired, expiredSubmitted, rows.Err()
+}
+
+// reservationStatus reports one order's in-flight row. The literals
+// must match the status values used by storage.RiskStore; found=false
+// means no live row (filled or released).
+func reservationStatus(riskPath, orderID string) (status string, found bool, err error) {
+	db, err := storage.OpenReadOnly(riskPath)
+	if err != nil {
+		return "", false, fmt.Errorf("open %s: %w", riskPath, err)
+	}
+	defer db.Close()
+	err = db.QueryRow(`SELECT status FROM in_flight_orders WHERE order_id = ?`, orderID).Scan(&status)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", false, nil
+	case err != nil:
+		return "", false, fmt.Errorf("read in_flight_orders: %w", err)
+	}
+	return status, true, nil
+}
+
+// releaseReason reports the audit reason one order left the book
+// with, if it left via a release at all.
+func releaseReason(riskPath, orderID string) (reason string, found bool, err error) {
+	db, err := storage.OpenReadOnly(riskPath)
+	if err != nil {
+		return "", false, fmt.Errorf("open %s: %w", riskPath, err)
+	}
+	defer db.Close()
+	err = db.QueryRow(`SELECT reason FROM released_orders WHERE order_id = ?`, orderID).Scan(&reason)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", false, nil
+	case err != nil:
+		return "", false, fmt.Errorf("read released_orders: %w", err)
+	}
+	return reason, true, nil
 }
 
 func setDiff(a, b map[string]bool) []string {

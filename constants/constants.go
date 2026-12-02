@@ -34,6 +34,22 @@ const (
         QueueExecutionDeadLetters = "execution.orders.dead"
         OrderCreatedTTLMillis     int64 = 60000
 
+        // Drain-gate timing. The dead-letter worker proves risk.orders
+        // quiescent by round-tripping a lifecycle.barrier message through
+        // the lifecycle queue (see cmd/risk): the barrier is bounded by
+        // the backlog ahead of it, never by ongoing traffic, but a
+        // barrier that cannot round-trip at all (lifecycle worker gone
+        // or wedged) must never wedge the dead-letter worker with it —
+        // LifecycleBarrierTimeoutMillis is that backstop. A SUBMITTED
+        // reservation whose dead-letter fired is released only after
+        // SubmittedReleaseGraceMillis, belt and braces behind the barrier;
+        // the deferred-release worker scans every
+        // DeferredReleaseScanMillis. Lives here so the chaos harness
+        // derives its waits from the same numbers.
+        LifecycleBarrierTimeoutMillis int64 = 10000
+        SubmittedReleaseGraceMillis   int64 = 5000
+        DeferredReleaseScanMillis     int64 = 500
+
         // SQLite state files. One file per service — never share a file
         // between processes (single-writer ownership is a design rule, not a
         // preference). OpenDB creates the parent directory if needed.

@@ -13,7 +13,11 @@ import (
 	"trading-system/pkg/position"
 )
 
-
+// PositionStore is the position service's persistent state: the fills
+// inbox (idempotency markers) and the per-symbol ledger, in one file so
+// that "mark fill as applied" and "apply fill" commit atomically — the
+// transactional inbox pattern. A restart no longer forgets positions
+// or dedup markers.
 type PositionStore struct {
 	db *sql.DB
 }
@@ -116,7 +120,8 @@ func (s *PositionStore) ApplyFillTx(ctx context.Context, fill events.OrderFilled
 // The store itself always reads fresh state inside its transactions, so
 // there is no in-memory copy to keep in sync.
 func (s *PositionStore) LoadAll(ctx context.Context) (map[string]position.Position, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT symbol, quantity, average, realized_pnl FROM positions`)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT symbol, quantity, average, realized_pnl FROM positions`)
 	if err != nil {
 		return nil, fmt.Errorf("load positions: %w", err)
 	}

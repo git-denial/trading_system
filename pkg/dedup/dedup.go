@@ -85,7 +85,7 @@ func (c *Cache) CheckOrSet(key string) bool {
 	// 2. Check existence
 	if _, exists := s.entries[key]; exists {
 		return true // Duplicate found
-		
+
 	}
 
 	// 3. O(1) eviction if capacity is reached (remove oldest head)
