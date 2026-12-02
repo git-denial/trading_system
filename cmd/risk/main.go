@@ -663,6 +663,20 @@ func runDeferredReleaseWorker(ctx context.Context, rabbit *messaging.RabbitMQ, s
         }
         defer ch.Close()
 
+        // This worker consumes nothing, so unlike the other three it never
+        // sees its channel's death as a closed delivery channel: its only
+        // broker interaction is the barrier publish, which on a closed
+        // channel fails fast with ErrClosed forever. Watch the channel so a
+        // close exits this worker instead — the worker-exit cancellation
+        // restarts the process, the durable parks survive the restart, and
+        // the next boot retires them on its first scan. Buffered(1): the
+        // library's single notification can never block, even if it fires
+        // mid-scan (amqp091-go delivers it from a background goroutine when
+        // the listener is full, and it closes the listener chan on final
+        // teardown, so abnormal and graceful closes both wake the select
+        // below).
+        chClosed := ch.NotifyClose(make(chan *amqp.Error, 1))
+
         scanEvery := time.Duration(constants.DeferredReleaseScanMillis) * time.Millisecond
         tick := time.NewTicker(scanEvery)
         defer tick.Stop()
@@ -671,6 +685,9 @@ func runDeferredReleaseWorker(ctx context.Context, rabbit *messaging.RabbitMQ, s
                 releaseDueDeferred(ctx, rabbit, ch, store)
                 select {
                 case <-ctx.Done():
+                        return
+                case e := <-chClosed:
+                        log.Printf("Deferred-release worker: channel closed (%v) — stopping so the supervisor restarts the process; the durable parks retire on the next boot's first scan.", e)
                         return
                 case <-tick.C:
                 }
