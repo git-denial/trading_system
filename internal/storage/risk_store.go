@@ -489,12 +489,19 @@ func (s *RiskStore) ReleaseReservation(ctx context.Context, orderID string, atte
 			return ReleaseNoMatch, nil
 		case err != nil:
 			return 0, fmt.Errorf("release diagnosis %s: %w", orderID, err)
+		case curAttempt != attempt:
+			// Live row on a newer attempt than this dead-letter's —
+			// the replay superseded it, whatever the row's status: a
+			// stale dead-letter parks nothing (a SUBMITTED row on the
+			// newer attempt is that attempt's concern — its own fill
+			// or its own dead-letter).
+			return ReleaseStaleAttempt, nil
 		case status == statusSubmitted:
 			// The order was consumed; its fill may still land.
 			return ReleaseSubmitted, nil
 		default:
-			// Live reservation on a newer attempt than this
-			// dead-letter's — the replay superseded it.
+			// This attempt's live reservation, somehow not RESERVED —
+			// unreachable (the DELETE above matched it); refuse.
 			return ReleaseStaleAttempt, nil
 		}
 	}

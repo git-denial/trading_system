@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/shopspring/decimal"
 )
@@ -214,6 +215,64 @@ func TestAttemptBumpMonotonicAcrossRedeliveries(t *testing.T) {
 	}
 	if d, stored, err := store.ApproveAndReserve(ctx, testIntent("u1", "BUY", "0.01", "65000"), testOrder("ord-u", "BUY", "0.01", "65000"), max); err != nil || d != DecisionRetired || stored != nil {
 		t.Fatalf("replay after release = %v, %+v, %v; want RETIRED with no payload", d, stored, err)
+	}
+}
+
+// TestStaleDeadLetterOnSubmittedRowIsNotParked pins the diagnostic
+// order inside ReleaseReservation: a dead-letter minted from a
+// superseded copy must be refused as STALE_ATTEMPT even when the live
+// row is SUBMITTED. Pre-fix, the submitted check fired first, a stale
+// attempt-1 dead-letter meeting a replay-bumped (attempt 2) SUBMITTED
+// row was misclassified as SUBMITTED, and handleDeadLetter parked
+// (order, 1) — spending the 5s grace and a barrier round-trip only for
+// ReleaseSubmittedReservation to diagnose the same STALE_ATTEMPT
+// refusal the dead-letter could have had immediately.
+func TestStaleDeadLetterOnSubmittedRowIsNotParked(t *testing.T) {
+	ctx := context.Background()
+	store := openTestRiskStore(t)
+	max := decimal.RequireFromString("0.2")
+
+	// 1. ord-p approved (attempt 1); execution consumes it (SUBMITTED).
+	if d, _, err := store.ApproveAndReserve(ctx, testIntent("p1", "BUY", "0.01", "65000"), testOrder("ord-p", "BUY", "0.01", "65000"), max); err != nil || d != DecisionApproved {
+		t.Fatalf("approve ord-p = %v, %v; want APPROVED", d, err)
+	}
+	if found, err := store.MarkSubmitted(ctx, "ord-p"); err != nil || !found {
+		t.Fatalf("mark submitted ord-p = %v, %v; want found", found, err)
+	}
+
+	// 2. The intent replays before risk Acks it: the reservation bumps
+	//    to attempt 2 while SUBMITTED (bump committed before the
+	//    re-publish; the attempt-2 copy is the live one).
+	d, stored, err := store.ApproveAndReserve(ctx, testIntent("p1", "BUY", "0.01", "65000"), testOrder("ord-p", "BUY", "0.01", "65000"), max)
+	if err != nil || d != DecisionDuplicate || stored == nil {
+		t.Fatalf("replayed intent = %v, %v, %+v; want DUPLICATE with payload", d, err, stored)
+	}
+	if stored.Attempt != 2 {
+		t.Fatalf("replayed attempt = %d; want 2 (bumped while SUBMITTED)", stored.Attempt)
+	}
+
+	// 3. The stale attempt-1 copy dead-letters: refused immediately as
+	//    stale — no misclassification, no park minted for a superseded
+	//    copy.
+	if outcome, err := store.ReleaseReservation(ctx, "ord-p", 1); err != nil || outcome != ReleaseStaleAttempt {
+		t.Fatalf("stale dead-letter on SUBMITTED row = %v, %v; want STALE_ATTEMPT refusal (no park)", outcome, err)
+	}
+	var parks int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM deferred_releases`).Scan(&parks); err != nil || parks != 0 {
+		t.Fatalf("deferred_releases = %d, %v; want 0 (a stale dead-letter parks nothing)", parks, err)
+	}
+
+	// 4. The CURRENT attempt's own dead-letter still classifies as
+	//    SUBMITTED (the fail-closed edge recovery is unchanged) and its
+	//    park retires the live row exactly as designed.
+	if outcome, err := store.ReleaseReservation(ctx, "ord-p", 2); err != nil || outcome != ReleaseSubmitted {
+		t.Fatalf("current attempt dead-letter = %v, %v; want SUBMITTED refusal (parked)", outcome, err)
+	}
+	if err := store.DeferSubmittedRelease(ctx, "ord-p", 2, time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("park current attempt: %v", err)
+	}
+	if outcome, err := store.ReleaseSubmittedReservation(ctx, "ord-p", 2); err != nil || outcome != ReleaseReleased {
+		t.Fatalf("deferred release of ord-p = %v, %v; want RELEASED", outcome, err)
 	}
 }
 
