@@ -4,6 +4,9 @@
 //	price < mean x (1 - band)  ->  BUY   (price dipped below recent history)
 //	price > mean x (1 + band)  ->  SELL  (price ran above recent history)
 //
+// Size scales with the gap: one base clip per full band width of
+// deviation from the mean, floored to one clip, capped at a maximum.
+//
 // The rule is deliberately symmetric: it sells strength and buys weakness
 // regardless of current inventory, so the book can run long in selloffs,
 // short in rallies, and flip through zero — exactly the two-sided flow
@@ -47,7 +50,7 @@ import (
 // Signal is one trading decision: at most one per observed tick.
 type Signal struct {
 	Side     string          // "BUY" or "SELL"
-	Quantity decimal.Decimal // fixed size
+	Quantity decimal.Decimal // deviation-scaled: base clips per band width of gap, capped
 	Reason   string          // human-readable explanation, for logs
 }
 
@@ -57,15 +60,17 @@ type Engine struct {
 	window int             // prices retained per symbol
 	warmup int             // observations (recorded + candidate) required before any signal
 	band   decimal.Decimal // fractional band around the mean (0.005 = 0.5%)
-	qty    decimal.Decimal // fixed quantity per signal
+	qty    decimal.Decimal // base clip: quantity per full band width of deviation
+	maxQty decimal.Decimal // cap on any single signal's quantity
 
 	prices map[string][]decimal.Decimal
 }
 
-// New builds an Engine. It panics on nonsensical configuration: a
-// mis-configured trading engine should fail loudly at construction, not
-// trade quietly with broken parameters.
-func New(window, warmup int, band, qty decimal.Decimal) *Engine {
+// New builds an Engine. Sizes scale with deviation: one base clip (qty)
+// per full band width of gap from the mean, capped at maxQty. It panics
+// on nonsensical configuration: a mis-configured trading engine should
+// fail loudly at construction, not trade quietly with broken parameters.
+func New(window, warmup int, band, qty, maxQty decimal.Decimal) *Engine {
 	switch {
 	case window <= 0:
 		panic("strategy: window must be > 0")
@@ -75,14 +80,35 @@ func New(window, warmup int, band, qty decimal.Decimal) *Engine {
 		panic("strategy: band must be > 0")
 	case !qty.IsPositive():
 		panic("strategy: qty must be > 0")
+	case !maxQty.IsPositive() || maxQty.LessThan(qty):
+		panic("strategy: maxQty must be >= qty")
+	case !maxQty.Div(qty).IsInteger():
+		panic("strategy: maxQty must be a whole multiple of qty")
 	}
 	return &Engine{
 		window: window,
 		warmup: warmup,
 		band:   band,
 		qty:    qty,
+		maxQty: maxQty,
 		prices: make(map[string][]decimal.Decimal),
 	}
+}
+
+// sizeFor scales the base clip by deviation: one base clip per full band
+// width of fractional deviation from the mean, minimum one clip (the
+// engine only fires beyond the band), capped at maxQty per signal.
+func (e *Engine) sizeFor(dev decimal.Decimal) decimal.Decimal {
+	clips := dev.Div(e.band).Floor()
+	one := decimal.NewFromInt(1)
+	if clips.LessThan(one) {
+		clips = one
+	}
+	size := e.qty.Mul(clips)
+	if size.GreaterThan(e.maxQty) {
+		size = e.maxQty
+	}
+	return size
 }
 
 // Evaluate computes the signal a price would fire against the symbol's
@@ -115,20 +141,22 @@ func (e *Engine) Evaluate(symbol string, price decimal.Decimal) (Signal, bool) {
 
 	switch {
 	case price.GreaterThan(upper):
-		dev := price.Sub(mean).Div(mean).Mul(decimal.NewFromInt(100)).StringFixed(2)
+		dev := price.Sub(mean).Div(mean) // fractional deviation above the mean
+		devPct := dev.Mul(decimal.NewFromInt(100)).StringFixed(2)
 		return Signal{
 			Side:     "SELL",
-			Quantity: e.qty,
+			Quantity: e.sizeFor(dev),
 			Reason: fmt.Sprintf("%s %s is %s%% above the %d-tick mean %s (band %s%%)",
-				symbol, price.StringFixed(2), dev, n, mean.StringFixed(2), bandPct),
+				symbol, price.StringFixed(2), devPct, n, mean.StringFixed(2), bandPct),
 		}, true
 	case price.LessThan(lower):
-		dev := mean.Sub(price).Div(mean).Mul(decimal.NewFromInt(100)).StringFixed(2)
+		dev := mean.Sub(price).Div(mean) // fractional deviation below the mean
+		devPct := dev.Mul(decimal.NewFromInt(100)).StringFixed(2)
 		return Signal{
 			Side:     "BUY",
-			Quantity: e.qty,
+			Quantity: e.sizeFor(dev),
 			Reason: fmt.Sprintf("%s %s is %s%% below the %d-tick mean %s (band %s%%)",
-				symbol, price.StringFixed(2), dev, n, mean.StringFixed(2), bandPct),
+				symbol, price.StringFixed(2), devPct, n, mean.StringFixed(2), bandPct),
 		}, true
 	}
 	return Signal{}, false

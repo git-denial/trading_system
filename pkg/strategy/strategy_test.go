@@ -9,11 +9,12 @@ import (
 
 func d(s string) decimal.Decimal { return decimal.RequireFromString(s) }
 
-// newTestEngine: window 20, warmup 8, band 0.5%, qty 0.01 — the service's
-// default configuration (the service derives warmup = window/2; the test
-// uses 8 to exercise the mechanics with hand-checkable numbers).
+// newTestEngine: window 20, warmup 8, band 0.5%, base clip 0.01, max clip
+// 0.05 — the service's default configuration (the service derives warmup
+// = window/2; the test uses 8 to exercise the mechanics with
+// hand-checkable numbers).
 func newTestEngine() *Engine {
-	return New(20, 8, d("0.005"), d("0.01"))
+	return New(20, 8, d("0.005"), d("0.01"), d("0.05"))
 }
 
 // feed mirrors the service's happy path for one tick: evaluate, publish
@@ -30,13 +31,17 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		name string
 		fn   func()
 	}{
-		{"window zero", func() { New(0, 1, d("0.005"), d("0.01")) }},
-		{"window negative", func() { New(-5, 1, d("0.005"), d("0.01")) }},
-		{"warmup zero", func() { New(20, 0, d("0.005"), d("0.01")) }},
-		{"warmup above window", func() { New(20, 21, d("0.005"), d("0.01")) }},
-		{"band zero", func() { New(20, 8, d("0"), d("0.01")) }},
-		{"band negative", func() { New(20, 8, d("-0.005"), d("0.01")) }},
-		{"qty zero", func() { New(20, 8, d("0.005"), d("0")) }},
+		{"window zero", func() { New(0, 1, d("0.005"), d("0.01"), d("0.05")) }},
+		{"window negative", func() { New(-5, 1, d("0.005"), d("0.01"), d("0.05")) }},
+		{"warmup zero", func() { New(20, 0, d("0.005"), d("0.01"), d("0.05")) }},
+		{"warmup above window", func() { New(20, 21, d("0.005"), d("0.01"), d("0.05")) }},
+		{"band zero", func() { New(20, 8, d("0"), d("0.01"), d("0.05")) }},
+		{"band negative", func() { New(20, 8, d("-0.005"), d("0.01"), d("0.05")) }},
+		{"qty zero", func() { New(20, 8, d("0.005"), d("0"), d("0.05")) }},
+		{"max zero", func() { New(20, 8, d("0.005"), d("0.01"), d("0")) }},
+		{"max negative", func() { New(20, 8, d("0.005"), d("0.01"), d("-0.05")) }},
+		{"max below base", func() { New(20, 8, d("0.005"), d("0.01"), d("0.005")) }},
+		{"max not a multiple of base", func() { New(20, 8, d("0.005"), d("0.01"), d("0.015")) }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -74,26 +79,30 @@ func TestDipBuysAndRallySells(t *testing.T) {
 		feed(e, "BTCUSDT", "100")
 	}
 
-	// Rally: +1% in one tick -> SELL.
+	// Rally: +1% in one tick -> SELL. The gap is 1.78 band widths (n=9,
+	// mean = 901/9 = 100.11, dev = 8/901 = 0.89%), so the scaled size is
+	// one base clip: floor(1.78) = 1 -> 0.01.
 	sig, ok := feed(e, "BTCUSDT", "101")
 	if !ok || sig.Side != "SELL" {
 		t.Fatalf("rally tick = %+v, fired=%v; want SELL", sig, ok)
 	}
 	if !sig.Quantity.Equal(d("0.01")) {
-		t.Fatalf("signal quantity = %s, want 0.01", sig.Quantity)
+		t.Fatalf("signal quantity = %s, want 0.01 (1.78 band widths -> 1 base clip)", sig.Quantity)
 	}
 	if !strings.Contains(sig.Reason, "BTCUSDT") {
 		t.Fatalf("signal reason should mention the symbol, got %q", sig.Reason)
 	}
 
-	// Crash: -2% from the mean (window now carries the 101) -> BUY.
-	// mean = (8x100 + 101)/9 = 100.111..; lower = mean x 0.995 = 99.61..; 99 < lower.
+	// Crash: -1% from the mean (window now carries the 101: 8x100 + 101,
+	// sum 901) -> BUY. Candidate 99 makes n=10, sum 1000, mean exactly
+	// 100; dev = 1% = exactly 2 band widths, so the scaled size is two
+	// base clips: floor(2.0) = 2 -> 0.02.
 	sig, ok = feed(e, "BTCUSDT", "99")
 	if !ok || sig.Side != "BUY" {
 		t.Fatalf("dip tick = %+v, fired=%v; want BUY", sig, ok)
 	}
-	if !sig.Quantity.Equal(d("0.01")) {
-		t.Fatalf("signal quantity = %s, want 0.01", sig.Quantity)
+	if !sig.Quantity.Equal(d("0.02")) {
+		t.Fatalf("signal quantity = %s, want 0.02 (exactly 2 band widths -> 2 base clips)", sig.Quantity)
 	}
 	if !strings.Contains(sig.Reason, "BTCUSDT") {
 		t.Fatalf("signal reason should mention the symbol, got %q", sig.Reason)
@@ -172,7 +181,7 @@ func TestSymbolsAreIndependent(t *testing.T) {
 }
 
 func TestWindowEvictsStalePrices(t *testing.T) {
-	e := New(20, 8, d("0.005"), d("0.01"))
+	e := New(20, 8, d("0.005"), d("0.01"), d("0.05"))
 	for i := 0; i < 20; i++ {
 		feed(e, "BTCUSDT", "100")
 	}
@@ -266,5 +275,86 @@ func TestRedeliveryDoesNotDoubleCount(t *testing.T) {
 	// harm the length/copies assertions above prevent.
 	if sig, ok := feed(e, "BTCUSDT", "100.5"); ok {
 		t.Fatalf("window diverged from single-pass semantics: fired %s unexpectedly", sig.Side)
+	}
+}
+
+// TestSizeScalesWithDeviation sweeps candidate ticks against a FIXED warm
+// window (8 x 100, Evaluate-only so the window never moves) and checks
+// the deviation-scaled size on both sides: one base clip (0.01) per full
+// band width (0.5%) of gap from the mean, floored to one clip, capped at
+// the 0.05 max. Every candidate p sees n = 9, mean = (800 + p)/9:
+//
+//	p      dev from mean        band widths  clips  size
+//	100.6  4.8/900.6  = 0.53%   1.07         1      0.01
+//	101    8/901      = 0.89%   1.78         1      0.01
+//	101.5  12/901.5   = 1.33%   2.66         2      0.02
+//	102    16/902     = 1.77%   3.55         3      0.03
+//	103    24/903     = 2.66%   5.32         5      0.05  (5 clips = max)
+//	110    80/910     = 8.79%   17.58        17     0.05  (capped from 0.17)
+//
+// The BUY side mirrors it exactly (same gaps below the mean): 99.4/99
+// -> 0.01, 98.5 -> 0.02, 98 -> 0.03, 97 -> 0.05 (5 clips = max), 90 ->
+// 0.05 (capped from 0.17). Strength sells and weakness buys at the same
+// scale.
+func TestSizeScalesWithDeviation(t *testing.T) {
+	e := newTestEngine()
+	for i := 0; i < 8; i++ {
+		e.Record("BTCUSDT", d("100"))
+	}
+	cases := []struct {
+		price string
+		side  string
+		size  string
+	}{
+		{"100.6", "SELL", "0.01"},
+		{"101", "SELL", "0.01"},
+		{"101.5", "SELL", "0.02"},
+		{"102", "SELL", "0.03"},
+		{"103", "SELL", "0.05"},
+		{"110", "SELL", "0.05"},
+		{"99.4", "BUY", "0.01"},
+		{"99", "BUY", "0.01"},
+		{"98.5", "BUY", "0.02"},
+		{"98", "BUY", "0.03"},
+		{"97", "BUY", "0.05"},
+		{"90", "BUY", "0.05"},
+	}
+	for _, c := range cases {
+		sig, ok := e.Evaluate("BTCUSDT", d(c.price))
+		if !ok || sig.Side != c.side {
+			t.Fatalf("tick %s = %+v, fired=%v; want %s", c.price, sig, ok, c.side)
+		}
+		if !sig.Quantity.Equal(d(c.size)) {
+			t.Fatalf("tick %s quantity = %s, want %s", c.price, sig.Quantity, c.size)
+		}
+	}
+}
+
+// TestCapClampsSizes pins the cap with a tighter engine (max 0.02): a
+// tick more than five band widths out carries 5+ clips raw, but the
+// signal must clamp at the configured maximum; a mild tick below the
+// cap stays unclamped.
+func TestCapClampsSizes(t *testing.T) {
+	e := New(20, 8, d("0.005"), d("0.01"), d("0.02"))
+	for i := 0; i < 8; i++ {
+		feed(e, "BTCUSDT", "100")
+	}
+	// 103 is 5.32 band widths out (n=9, mean 100.33, dev 24/903 = 2.66%):
+	// 5 clips = 0.05 raw, clamped to the 0.02 max.
+	sig, ok := feed(e, "BTCUSDT", "103")
+	if !ok || sig.Side != "SELL" {
+		t.Fatalf("gap-up tick = %+v, fired=%v; want SELL", sig, ok)
+	}
+	if !sig.Quantity.Equal(d("0.02")) {
+		t.Fatalf("signal quantity = %s, want 0.02 (5 clips = 0.05 raw, clamped to max)", sig.Quantity)
+	}
+	// 101 after the recorded 103: n=10, sum 1004, mean 100.4, dev 0.60% =
+	// 1.20 band widths — one clip, below the cap, unclamped.
+	sig, ok = feed(e, "BTCUSDT", "101")
+	if !ok || sig.Side != "SELL" {
+		t.Fatalf("mild gap = %+v, fired=%v; want SELL", sig, ok)
+	}
+	if !sig.Quantity.Equal(d("0.01")) {
+		t.Fatalf("signal quantity = %s, want 0.01 (1 clip, below the cap)", sig.Quantity)
 	}
 }

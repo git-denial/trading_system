@@ -19,6 +19,7 @@ import (
 func main() {
 	window := flag.Int("window", 20, "rolling number of prices per symbol behind the mean-reversion mean")
 	band := flag.String("band", "0.005", "signal band around the rolling mean, as a fraction (0.005 = 0.5%%: above -> SELL, below -> BUY)")
+	maxClip := flag.String("max-clip", "0.05", "maximum quantity per signal, a whole multiple of the 0.01 base clip (four clips at the default pin risk's 0.2 per-side cap)")
 	flag.Parse()
 
 	bandDec, err := decimal.NewFromString(*band)
@@ -27,6 +28,14 @@ func main() {
 	}
 	if *window < 2 {
 		log.Fatalf("-window must be >= 2, got %d", *window)
+	}
+	maxDec, err := decimal.NewFromString(*maxClip)
+	if err != nil || !maxDec.IsPositive() {
+		log.Fatalf("-max-clip must be a positive quantity, got %q", *maxClip)
+	}
+	baseClip := decimal.RequireFromString("0.01")
+	if !maxDec.Div(baseClip).IsInteger() {
+		log.Fatalf("-max-clip must be a whole multiple of the 0.01 base clip, got %q", *maxClip)
 	}
 
 	// The engine trades once it has half a window of history.
@@ -53,9 +62,9 @@ func main() {
 	}
 
 	deduplicator := dedup.New(3*time.Minute, 10000)
-	engine := strategy.New(*window, warmup, bandDec, decimal.RequireFromString("0.01"))
-	log.Printf("Strategy service started. Mean-reversion engine: window=%d warmup=%d band=%s%% qty=0.01",
-		*window, warmup, bandDec.Mul(decimal.NewFromInt(100)).StringFixed(2))
+	engine := strategy.New(*window, warmup, bandDec, baseClip, maxDec)
+	log.Printf("Strategy service started. Mean-reversion engine: window=%d warmup=%d band=%s%% base-clip=%s max-clip=%s (size scales with deviation: one base clip per band width, capped)",
+		*window, warmup, bandDec.Mul(decimal.NewFromInt(100)).StringFixed(2), baseClip.StringFixed(2), maxDec.StringFixed(2))
 
 	for message := range messages {
 		env, err := events.Unwrap(message.Body)
