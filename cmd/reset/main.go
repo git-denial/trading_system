@@ -109,14 +109,6 @@ func plan(dbOnly, queuesOnly, recreate bool) {
 			fmt.Printf("    %s\n", q)
 		}
 	}
-	switch {
-	case dbOnly:
-		fmt.Println("    (skipped: --db-only)")
-	default:
-		for _, q := range queues {
-			fmt.Printf("    %s\n", q)
-		}
-	}
 
 	fmt.Println("would delete files:")
 	switch {
