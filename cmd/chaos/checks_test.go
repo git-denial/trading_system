@@ -326,3 +326,139 @@ func TestSnapshotSummaryStable(t *testing.T) {
 		t.Errorf("fills = %d/%d, want 1/1", a.FillsPos, a.FillsRisk)
 	}
 }
+
+// TestPickStuckSide pins the injection's side choice against risk's own
+// directional bound: the picked side is the one a fresh 0.01 clip still
+// fits on, preferring the wider margin — the side concurrent strategy
+// traffic cannot wedge shut between the read and risk's evaluation —
+// while ties (a fresh book is always one) go to SELL, exactly what the
+// old settled-only pick chose there. ok=false is the both-sides-pinned
+// corner the injection drains dead-letter releases to escape.
+func TestPickStuckSide(t *testing.T) {
+	clip := decimal.RequireFromString("0.01")
+	cases := []struct {
+		name                   string
+		settled, buyIn, sellIn string
+		want                   string
+		wantOK                 bool
+	}{
+		{"fresh book ties to SELL", "0", "0", "0", "SELL", true},
+		{"short book reduces via BUY", "-0.05", "0", "0", "BUY", true},
+		{"long book reduces via SELL", "0.05", "0", "0", "SELL", true},
+		{"sell side pinned opens BUY", "0", "0", "0.2", "BUY", true},
+		{"buy side pinned opens SELL", "0", "0.2", "0", "SELL", true},
+		{"one clip under the limit prefers the wide-margin side", "0", "0", "0.19", "BUY", true},
+		{"both sides pinned picks nothing", "0", "0.2", "0.2", "", false},
+		{"both sides one clip under ties to SELL", "0", "0.19", "0.19", "SELL", true},
+	}
+	for _, tc := range cases {
+		side, ok := pickStuckSide(
+			decimal.RequireFromString(tc.settled),
+			decimal.RequireFromString(tc.buyIn),
+			decimal.RequireFromString(tc.sellIn),
+			clip, maxPos)
+		if ok != tc.wantOK || (tc.wantOK && side != tc.want) {
+			t.Errorf("%s: pickStuckSide(%s, %s, %s) = %q, %v; want %q, %v",
+				tc.name, tc.settled, tc.buyIn, tc.sellIn, side, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
+// TestPickStuckSideMirrorsRiskApproval proves the property the fix
+// lives or dies on, against the real store: when pickStuckSide says a
+// side fits, risk's ApproveAndReserve really approves a fresh 0.01
+// clip on that side against the same book — and when it reports the
+// both-sides-pinned corner, risk really rejects either side, which is
+// why the injection waits for dead-letter releases instead of picking.
+func TestPickStuckSideMirrorsRiskApproval(t *testing.T) {
+	dir := t.TempDir()
+	riskPath := filepath.Join(dir, "risk.db")
+	_, rs := openStores(t, filepath.Join(dir, "position.db"), riskPath)
+	ctx := context.Background()
+
+	clip := decimal.RequireFromString("0.01")
+	reserve := func(side string, n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			id := uuid.NewString()
+			intent := events.OrderIntent{ID: id, Symbol: "BTCUSDT", Side: side,
+				Quantity: clip, Price: decimal.RequireFromString("65000"), Time: 1}
+			order := events.OrderCreated{OrderID: "order-" + id, Symbol: "BTCUSDT", Side: side,
+				Quantity: clip, Price: decimal.RequireFromString("65000"), Time: 1}
+			decision, _, err := rs.ApproveAndReserve(ctx, intent, order, maxPos)
+			if err != nil || decision != storage.DecisionApproved {
+				t.Fatalf("pin %s clip %d: decision %v, err %v; want approved", side, i+1, decision, err)
+			}
+		}
+	}
+	attempt := func(side string) storage.RiskDecision {
+		t.Helper()
+		id := uuid.NewString()
+		intent := events.OrderIntent{ID: id, Symbol: "BTCUSDT", Side: side,
+			Quantity: clip, Price: decimal.RequireFromString("65000"), Time: 1}
+		order := events.OrderCreated{OrderID: "order-" + id, Symbol: "BTCUSDT", Side: side,
+			Quantity: clip, Price: decimal.RequireFromString("65000"), Time: 1}
+		decision, _, err := rs.ApproveAndReserve(ctx, intent, order, maxPos)
+		if err != nil {
+			t.Fatalf("attempt %s: %v", side, err)
+		}
+		return decision
+	}
+
+	// The reported flake, exactly: 20 SELL clips = the whole −0.2 side.
+	// The pick must flip to BUY, and risk must approve that BUY.
+	reserve("SELL", 20)
+	settled, buyIn, sellIn, err := readRiskExposure(riskPath, "BTCUSDT")
+	if err != nil {
+		t.Fatalf("exposure read: %v", err)
+	}
+	if !settled.IsZero() || !buyIn.IsZero() || !sellIn.Equal(maxPos) {
+		t.Fatalf("exposure = settled %s, BUY %s, SELL %s; want 0, 0, 0.2", settled, buyIn, sellIn)
+	}
+	side, ok := pickStuckSide(settled, buyIn, sellIn, clip, maxPos)
+	if !ok || side != "BUY" {
+		t.Fatalf("pick on sell-pinned book = %q, %v; want BUY, true", side, ok)
+	}
+	if d := attempt(side); d != storage.DecisionApproved {
+		t.Fatalf("risk decision on picked %s over sell-pinned book = %v; want approved", side, d)
+	}
+
+	// The both-pinned corner: 19 more BUYs make it 0.2/0.2 (the
+	// approved attempt above holds one BUY slot). The pick must refuse
+	// to choose, and risk must reject either side.
+	reserve("BUY", 19)
+	settled, buyIn, sellIn, err = readRiskExposure(riskPath, "BTCUSDT")
+	if err != nil {
+		t.Fatalf("exposure read: %v", err)
+	}
+	if side, ok := pickStuckSide(settled, buyIn, sellIn, clip, maxPos); ok {
+		t.Fatalf("pick on both-pinned book = %q, %v; want no side", side, ok)
+	}
+	for _, s := range []string{"BUY", "SELL"} {
+		if d := attempt(s); d != storage.DecisionRejected {
+			t.Fatalf("risk %s decision on both-pinned book = %v; want rejected", s, d)
+		}
+	}
+
+	// A settled position flows through the reader too: five SELL fills
+	// settle −0.05, which re-opens the BUY side of the corner.
+	for i := 0; i < 5; i++ {
+		if _, err := rs.ApplyFill(ctx, mkFill(uuid.NewString(), "SELL", "0.01", "65000")); err != nil {
+			t.Fatalf("settle fill %d: %v", i, err)
+		}
+	}
+	settled, buyIn, sellIn, err = readRiskExposure(riskPath, "BTCUSDT")
+	if err != nil {
+		t.Fatalf("exposure read: %v", err)
+	}
+	if !settled.Equal(decimal.RequireFromString("-0.05")) {
+		t.Fatalf("settled = %s; want -0.05", settled)
+	}
+	side, ok = pickStuckSide(settled, buyIn, sellIn, clip, maxPos)
+	if !ok || side != "BUY" {
+		t.Fatalf("pick on settled short book = %q, %v; want BUY, true", side, ok)
+	}
+	if d := attempt(side); d != storage.DecisionApproved {
+		t.Fatalf("risk decision on picked %s over settled short book = %v; want approved", side, d)
+	}
+}

@@ -736,33 +736,51 @@ func (h *harness) replayProbe() {
 // and execution's own (uuid.NewSHA1 over the stable namespaces), so
 // the rows and the audit trail name the same order the real
 // pipeline would have.
-func (h *harness) injectSubmittedNeverFill() (string, bool) {
-	// Trade like the replay probe: reduce the current BTCUSDT book, so
-	// the reservation never breaches the limit on either side.
-	side := "SELL"
-	if snap, err := readSnapshot(constants.DBPathPosition, constants.DBPathRisk); err == nil {
-		if q, ok := snap.riskQty["BTCUSDT"]; ok && q.IsNegative() {
-			side = "BUY"
-		}
-	}
+//
+// The injected side is picked from the live exposure risk itself will
+// project — settled plus per-side in-flight (pickStuckSide) — not
+// from the settled book alone: execution is down in this scenario,
+// so nothing ever settles, and a long soak's strategy traffic can
+// pin one side at the limit; a settled-only pick would be rejected
+// outright and the scenario would die waiting for RESERVED.
+// maxStuckInjections bounds how many rejected intents the injection
+// tolerates before failing the scenario. The side is picked from live
+// exposure with the wider margin, so a rejection needs same-side
+// strategy traffic to land inside the read-to-reserve window — three
+// in a row means the book is being re-pinned faster than it drains,
+// which is loud-worthy, not retry-worthy.
+const maxStuckInjections = 3
 
-	intentID := fmt.Sprintf("chaos-stuck-%d", h.rng.Int63())
-	orderID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("order:"+intentID)).String()
-	intent := events.OrderIntent{
-		ID:       intentID,
-		SignalID: "chaos-stuck-submitted",
-		Symbol:   "BTCUSDT",
-		Side:     side,
-		Quantity: decimal.RequireFromString("0.01"),
-		Price:    decimal.RequireFromString("65000"),
-		Time:     time.Now().UnixMilli(),
-	}
-	body, err := events.Wrap(events.EventTypeOrderIntent, "chaos-stuck", intent)
-	if err != nil {
-		h.abort(err)
+// pickStuckSide picks the side risk would still approve one more clip
+// for, mirroring ApproveAndReserve's directional bound exactly: the
+// candidate projects settled + same-side in-flight + clip against
+// ±maxPosition, breached only strictly, so a projection exactly at
+// the limit still fits (with zero margin). Among fitting sides it
+// takes the wider margin — the side concurrent strategy traffic
+// cannot wedge shut between this read and risk's evaluation; ties (a
+// fresh book is always one) go to SELL, exactly what the settled-only
+// pick chose there. ok=false: neither side fits — the book is pinned
+// on both sides and only dead-letter releases can open one.
+func pickStuckSide(settled, buyIn, sellIn, clip, maxPosition decimal.Decimal) (string, bool) {
+	sellProjected := settled.Sub(sellIn).Sub(clip)
+	buyProjected := settled.Add(buyIn).Add(clip)
+	sellOK := !sellProjected.LessThan(maxPosition.Neg())
+	buyOK := !buyProjected.GreaterThan(maxPosition)
+	switch {
+	case sellOK && !buyOK:
+		return "SELL", true
+	case buyOK && !sellOK:
+		return "BUY", true
+	case !sellOK && !buyOK:
 		return "", false
 	}
+	if maxPosition.Sub(buyProjected).GreaterThan(sellProjected.Add(maxPosition)) {
+		return "BUY", true
+	}
+	return "SELL", true
+}
 
+func (h *harness) injectSubmittedNeverFill() (string, bool) {
 	publish := func(routingKey string, body []byte) error {
 		ch, err := h.broker.Channel()
 		if err != nil {
@@ -772,15 +790,98 @@ func (h *harness) injectSubmittedNeverFill() (string, bool) {
 		return h.broker.Publish(ch, constants.ExchangeOrders, routingKey, body)
 	}
 
-	if err := publish(constants.RoutingKeyOrderIntent+intent.Symbol, body); err != nil {
-		h.abort(fmt.Errorf("stuck-submitted intent publish: %w", err))
-		return "", false
-	}
+	// A book pinned on BOTH sides (a selloff's BUY clips still live
+	// when a rally pins the SELL side) rejects any side. Pinned rows
+	// retire when their OrderCreated's TTL lapses — every strategy row
+	// is RESERVED here (execution is down, nothing ever submits), and
+	// its release is immediate once the dead-letter's barrier
+	// round-trips — so the pin always drains; bound the wait with the
+	// deferred-release machinery's own budget and fail loudly if a
+	// pathological market keeps both sides pinned anyway.
+	drainBudget := time.Duration(constants.OrderCreatedTTLMillis)*time.Millisecond +
+		time.Duration(constants.SubmittedReleaseGraceMillis)*time.Millisecond +
+		4*time.Duration(constants.DeferredReleaseScanMillis)*time.Millisecond +
+		2*time.Second
+	drainDeadline := time.Now().Add(drainBudget)
 
-	// The real pipeline must reserve it — every step here is
-	// deterministic, so a miss is a bug, loudly named.
-	if !h.waitOrderStatus(orderID, "RESERVED") {
-		return "", false
+	// The real pipeline must reserve it. A rejection is legitimate
+	// risk behavior under a pinned book, not a pipeline bug: risk
+	// writes nothing when it rejects (ApproveAndReserve returns before
+	// any insert), so the injection is retried with a fresh intent
+	// instead of failing the scenario — loudly, after
+	// maxStuckInjections tries.
+	var orderID, side string
+	injections := 0
+	inDrain := false
+	for {
+		settled, buyIn, sellIn, err := readRiskExposure(constants.DBPathRisk, "BTCUSDT")
+		if err != nil {
+			h.abort(fmt.Errorf("stuck-submitted exposure read: %w", err))
+			return "", false
+		}
+		pick, ok := pickStuckSide(settled, buyIn, sellIn, decimal.RequireFromString("0.01"), h.cfg.maxPosition)
+		if !ok {
+			if !inDrain {
+				h.notef("stuck-submitted: BTCUSDT book pinned on both sides (settled %s, BUY %s, SELL %s in flight) — waiting for dead-letter releases to open a side",
+					settled, buyIn, sellIn)
+				inDrain = true
+			}
+			if time.Now().After(drainDeadline) {
+				h.abort(fmt.Errorf("stuck-submitted: BTCUSDT book still pinned on both sides after %s (settled %s, BUY %s, SELL %s in flight) — dead-letter releases did not drain the limit",
+					drainBudget, settled, buyIn, sellIn))
+				return "", false
+			}
+			if !h.sleepInner(time.Duration(constants.DeferredReleaseScanMillis) * time.Millisecond) {
+				return "", false
+			}
+			continue
+		}
+		inDrain = false
+		side = pick
+		h.notef("stuck-submitted: BTCUSDT exposure settled %s, BUY %s, SELL %s in flight — injecting %s 0.01",
+			settled, buyIn, sellIn, side)
+
+		intentID := fmt.Sprintf("chaos-stuck-%d", h.rng.Int63())
+		orderID = uuid.NewSHA1(uuid.NameSpaceURL, []byte("order:"+intentID)).String()
+		intent := events.OrderIntent{
+			ID:       intentID,
+			SignalID: "chaos-stuck-submitted",
+			Symbol:   "BTCUSDT",
+			Side:     side,
+			Quantity: decimal.RequireFromString("0.01"),
+			Price:    decimal.RequireFromString("65000"),
+			Time:     time.Now().UnixMilli(),
+		}
+		body, err := events.Wrap(events.EventTypeOrderIntent, "chaos-stuck", intent)
+		if err != nil {
+			h.abort(err)
+			return "", false
+		}
+		if err := publish(constants.RoutingKeyOrderIntent+intent.Symbol, body); err != nil {
+			h.abort(fmt.Errorf("stuck-submitted intent publish: %w", err))
+			return "", false
+		}
+
+		found, status := h.pollOrderStatus(orderID, "RESERVED")
+		if h.aborted != nil || h.ctx.Err() != nil {
+			return "", false
+		}
+		if found && status == "RESERVED" {
+			break
+		}
+		if found {
+			h.abort(fmt.Errorf("stuck-submitted: order %s is %s, never RESERVED — the real pipeline mis-processed the injected intent",
+				orderID, status))
+			return "", false
+		}
+		injections++
+		if injections >= maxStuckInjections {
+			h.abort(fmt.Errorf("stuck-submitted: %d intents rejected or unconsumed — the BTCUSDT book never opened a slot (settled %s, BUY %s, SELL %s in flight at the last read); see risk.log in the scenario dir",
+				injections, settled, buyIn, sellIn))
+			return "", false
+		}
+		h.notef("stuck-submitted: order %s (%s 0.01) rejected — book at the limit; re-reading exposure and retrying with a fresh intent",
+			orderID, side)
 	}
 
 	// The crashed execution's confirmed OrderSubmitted — same bytes
@@ -789,7 +890,7 @@ func (h *harness) injectSubmittedNeverFill() (string, bool) {
 	submitted := events.OrderSubmitted{
 		OrderID:     orderID,
 		ExecutionID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("execution:"+orderID)).String(),
-		Symbol:      intent.Symbol,
+		Symbol:      "BTCUSDT",
 		Time:        time.Now().UnixMilli(),
 	}
 	sbody, err := events.Wrap(events.EventTypeOrderSubmitted, "chaos-stuck", submitted)
@@ -797,11 +898,14 @@ func (h *harness) injectSubmittedNeverFill() (string, bool) {
 		h.abort(err)
 		return "", false
 	}
-	if err := publish(constants.RoutingKeyOrderSubmitted+intent.Symbol, sbody); err != nil {
+	if err := publish(constants.RoutingKeyOrderSubmitted+submitted.Symbol, sbody); err != nil {
 		h.abort(fmt.Errorf("stuck-submitted OrderSubmitted publish: %w", err))
 		return "", false
 	}
 
+	// Deterministic by construction from here: the harness published
+	// the OrderSubmitted itself, so the lifecycle worker must mark the
+	// row — a miss really is a pipeline bug, loudly named.
 	if !h.waitOrderStatus(orderID, "SUBMITTED") {
 		return "", false
 	}
@@ -809,29 +913,48 @@ func (h *harness) injectSubmittedNeverFill() (string, bool) {
 	return orderID, true
 }
 
+// pollOrderStatus polls the risk db until the order's in-flight row
+// shows the wanted status or 10s pass, returning the last observed
+// row state. It does not abort on a timeout: found=false with no row
+// at all is exactly risk's DecisionRejected (ApproveAndReserve returns
+// before any insert), which the stuck-submitted injection retries
+// with a fresh intent. DB errors still abort — the harness cannot
+// proceed blind.
+func (h *harness) pollOrderStatus(orderID, want string) (found bool, status string) {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, fd, err := reservationStatus(constants.DBPathRisk, orderID)
+		if err != nil {
+			h.abort(fmt.Errorf("stuck-submitted status poll for %s: %w", orderID, err))
+			return false, ""
+		}
+		status, found = st, fd
+		if found && status == want {
+			return true, status
+		}
+		if time.Now().After(deadline) {
+			return found, status
+		}
+		if !h.sleepInner(300 * time.Millisecond) {
+			return false, ""
+		}
+	}
+}
+
 // waitOrderStatus polls the risk db until the order's in-flight
 // row shows the wanted status, failing the scenario loudly if
 // the real pipeline does not deliver it within 10s.
 func (h *harness) waitOrderStatus(orderID, want string) bool {
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		status, found, err := reservationStatus(constants.DBPathRisk, orderID)
-		if err != nil {
-			h.abort(fmt.Errorf("stuck-submitted status poll for %s: %w", orderID, err))
-			return false
-		}
-		if found && status == want {
-			return true
-		}
-		if time.Now().After(deadline) {
-			h.abort(fmt.Errorf("stuck-submitted: order %s never became %s within 10s (found=%v status=%q) — the real pipeline did not process the injected event",
-				orderID, want, found, status))
-			return false
-		}
-		if !h.sleepInner(300 * time.Millisecond) {
-			return false
-		}
+	found, status := h.pollOrderStatus(orderID, want)
+	if h.aborted != nil || h.ctx.Err() != nil {
+		return false
 	}
+	if found && status == want {
+		return true
+	}
+	h.abort(fmt.Errorf("stuck-submitted: order %s never became %s within 10s (found=%v status=%q) — the real pipeline did not process the injected event",
+		orderID, want, found, status))
+	return false
 }
 
 // ---- misc ------------------------------------------------------------------

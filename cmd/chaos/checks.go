@@ -357,6 +357,65 @@ func releaseReason(riskPath, orderID string) (reason string, found bool, err err
 	return reason, true, nil
 }
 
+// readRiskExposure returns what risk's own projection sees for one
+// symbol: the settled position plus the per-side totals of the live
+// in-flight clips. It mirrors projectedPositionTx exactly (risk_store):
+// every live row counts toward its own side — RESERVED and SUBMITTED
+// both hold capacity, and opposing sides are never netted. The
+// stuck-submitted injection picks its side against exactly this view:
+// the settled book alone is always zero in that scenario (execution
+// is down, nothing fills), yet the in-flight clips can pin either
+// side at the limit.
+func readRiskExposure(riskPath, symbol string) (settled, buyIn, sellIn decimal.Decimal, err error) {
+	settled, buyIn, sellIn = decimal.Zero, decimal.Zero, decimal.Zero
+
+	db, err := storage.OpenReadOnly(riskPath)
+	if err != nil {
+		return settled, buyIn, sellIn, fmt.Errorf("open %s: %w", riskPath, err)
+	}
+	defer db.Close()
+
+	var q string
+	switch err := db.QueryRow(`SELECT quantity FROM positions WHERE symbol = ?`, symbol).Scan(&q); {
+	case err == nil:
+		v, perr := decimal.NewFromString(q)
+		if perr != nil {
+			return settled, buyIn, sellIn, fmt.Errorf("position %s quantity %q: %w", symbol, q, perr)
+		}
+		settled = v
+	case errors.Is(err, sql.ErrNoRows):
+		// No settled position yet — the projection starts from zero.
+	default:
+		return settled, buyIn, sellIn, fmt.Errorf("read position %s: %w", symbol, err)
+	}
+
+	rows, err := db.Query(`SELECT side, quantity FROM in_flight_orders WHERE symbol = ?`, symbol)
+	if err != nil {
+		return settled, buyIn, sellIn, fmt.Errorf("read in_flight_orders %s: %w", symbol, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var side, qty string
+		if err := rows.Scan(&side, &qty); err != nil {
+			return settled, buyIn, sellIn, fmt.Errorf("scan in-flight: %w", err)
+		}
+		v, cerr := decimal.NewFromString(qty)
+		if cerr != nil {
+			return settled, buyIn, sellIn, fmt.Errorf("in-flight %s quantity %q: %w", side, qty, cerr)
+		}
+		switch side {
+		case "BUY":
+			buyIn = buyIn.Add(v)
+		case "SELL":
+			sellIn = sellIn.Add(v)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return settled, buyIn, sellIn, fmt.Errorf("iterate in-flight: %w", err)
+	}
+	return settled, buyIn, sellIn, nil
+}
+
 func setDiff(a, b map[string]bool) []string {
 	var out []string
 	for k := range a {
