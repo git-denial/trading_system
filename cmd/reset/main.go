@@ -19,6 +19,7 @@
 //	go run ./cmd/reset --dry-run    # show the plan and live queue depths, change nothing
 //	go run ./cmd/reset --db-only    # delete DBs only — RARELY what you want
 //	go run ./cmd/reset --queues-only
+//	go run ./cmd/reset --recreate   # DELETE queues instead of purging (topology changes)
 //
 // Stop the services before resetting (reset_script.sh does it for you):
 // a running service keeps writing to a deleted SQLite file through its
@@ -58,14 +59,18 @@ func main() {
 	dryRun := flag.Bool("dry-run", false, "show what would be done, change nothing")
 	dbOnly := flag.Bool("db-only", false, "delete the SQLite state only, leave queues untouched")
 	queuesOnly := flag.Bool("queues-only", false, "purge RabbitMQ queues only, keep the SQLite state")
+	recreate := flag.Bool("recreate", false, "delete the queues instead of purging them — required once after a topology change; setup re-declares them with current arguments")
 	flag.Parse()
 
 	if *dbOnly && *queuesOnly {
 		fatal("--db-only and --queues-only are mutually exclusive")
 	}
+	if *recreate && *dbOnly {
+		fatal("--recreate touches the queues; it cannot be combined with --db-only")
+	}
 
 	if *dryRun {
-		plan(*dbOnly, *queuesOnly)
+		plan(*dbOnly, *queuesOnly, *recreate)
 		return
 	}
 
@@ -73,7 +78,7 @@ func main() {
 
 	// Queues first — see the ordering note in the header comment.
 	if !*dbOnly {
-		purgeQueues()
+		resetQueues(*recreate)
 	}
 
 	if !*queuesOnly {
@@ -86,14 +91,19 @@ func main() {
 
 // plan prints what a real run would do, plus live queue depths when the
 // broker is reachable.
-func plan(dbOnly, queuesOnly bool) {
+func plan(dbOnly, queuesOnly, recreate bool) {
 	fmt.Println("DRY RUN — nothing will be changed")
 
-	fmt.Println("would purge queues:")
 	switch {
 	case dbOnly:
-		fmt.Println("    (skipped: --db-only)")
+		fmt.Println("would touch queues: (skipped: --db-only)")
+	case recreate:
+		fmt.Println("would DELETE (not purge) queues — topology takes effect on next setup:")
+		for _, q := range queues {
+			fmt.Printf("    %s\n", q)
+		}
 	default:
+		fmt.Println("would purge queues:")
 		for _, q := range queues {
 			fmt.Printf("    %s\n", q)
 		}
@@ -137,8 +147,11 @@ func plan(dbOnly, queuesOnly bool) {
 	}
 }
 
-// purgeQueues drops every ready message from every queue.
-func purgeQueues() {
+// resetQueues empties every queue: purge (drop buffered messages, keep
+// the queue and its arguments) or, in recreate mode, delete the queues
+// outright so setup can re-declare them with different arguments —
+// RabbitMQ refuses to change a live queue's arguments in place.
+func resetQueues(recreate bool) {
 	rabbit, err := messaging.NewRabbitMQ()
 	if err != nil {
 		fatal(fmt.Sprintf(
@@ -156,20 +169,32 @@ func purgeQueues() {
 	}
 	defer ch.Close()
 
-	fmt.Println("\n[1/2] purging durable queues:")
+	action := "purging"
+	if recreate {
+		action = "deleting (setup will re-declare with current arguments)"
+	}
+	fmt.Printf("\n[1/2] %s durable queues:\n", action)
 	total := 0
 	for _, q := range queues {
-		n, err := ch.QueuePurge(q, false)
+		var (
+			n   int
+			err error
+		)
+		if recreate {
+			n, err = ch.QueueDelete(q, false, false, false)
+		} else {
+			n, err = ch.QueuePurge(q, false)
+		}
 		var aerr *amqp.Error
 		switch {
 		case err == nil:
 			total += n
 			fmt.Printf("    %-28s %d message(s) discarded\n", q, n)
 		case errors.As(err, &aerr) && aerr.Code == amqp.NotFound:
-			// Nothing to purge; setup will (re)create it on next start.
+			// Nothing to do; setup will (re)create it on next start.
 			fmt.Printf("    %-28s absent (setup will declare it)\n", q)
 		default:
-			fatal(fmt.Sprintf("purge %s: %v", q, err))
+			fatal(fmt.Sprintf("%s %s: %v", action, q, err))
 		}
 	}
 	fmt.Printf("    total: %d message(s) removed from queues\n", total)
