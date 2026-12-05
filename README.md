@@ -38,6 +38,21 @@ position ◀── position.fills ◀── [fills] ◀──(order.filled)─�
 | **`cmd/reconcile`** | Opens `data/position.db` and `data/risk.db` read-only (`mode=ro`) and verifies fill coverage and settled position agreement. |
 | **`cmd/chaos`** | Automated fault-injection harness (`SIGKILL` mid-stream, delayed startup, duplicate fill replay) verifying invariants `I1`–`I5`. |
 
+## Branches
+
+| Branch | Focus | Key Additions / Differences |
+| :--- | :--- | :--- |
+| **`main`** | **Core Pipeline + Chaos Harness** | Implements the 5-service trading pipeline (`market-data`, `strategy`, `risk`, `execution`, `position`), RabbitMQ durable topic topology (`setup`, `reset`, `reconcile`), SQLite WAL transactional inbox/outbox, worst-case same-side `projectedPositionTx` + directional limit checks, age-based reservation reaper (`ReapStale`: 30s `RESERVED` / 5m `SUBMITTED`), and the `cmd/chaos` fault-injection suite (`baseline`, `late-start`, `crash-risk`, `crash-position`, `crash-execution`, `crash-all`, `replay`). |
+| **`rabbitmqdlqttl`** | **Broker-Enforced TTL + DLQ Reservation Lifecycle** | Removes `ReapStale` and replaces age-based reaping with a 60s per-message TTL on `OrderCreated` + dead-lettering (`dead.letters` → `execution.orders.dead`). Adds monotonic `Attempt` versioning (`DecisionRetired`), a `lifecycle.barrier` quiescence gate on `risk.orders`, durable `deferred_releases` + `released_orders` auditing for stuck `SUBMITTED` rows, graceful between-delivery shutdown in `cmd/execution`, `cmd/reset --recreate` for topology updates, `long-outage` & `stuck-submitted` chaos scenarios, and `verify.sh` / `SHA256SUMS.tree` (pins Go `1.23.4`). |
+| **`tui`** | **Bubble Tea Terminal Monitor** | Adds `cmd/tui`, a passive terminal UI built with Bubble Tea and Lip Gloss. Taps all 4 RabbitMQ exchanges via an exclusive auto-delete queue, polls queue depths/consumers, reads `data/position.db` and `data/risk.db` read-only (`mode=ro`) every 500ms, shows `fills_inbox` sync/divergence, market sparklines, risk limit bars, and a scrollable live event stream (`go.mod` adds `bubbletea` and `lipgloss`). |
+| **`dashboard`** | **HTMX SSE + Apache ECharts Web UI** | Adds `cmd/dashboard` with zero extra Go module dependencies (all templates and JS/CSS assets embedded via `//go:embed`). Serves a live trading desk at `:8080` using SSE (`/events` for HTMX KPI/table swaps, `/events/charts` for ECharts live price & realized/unrealized PnL curves, and `/healthz`). |
+
+### Combining Features Across Branches
+
+* **`cmd/dashboard`** can be copied directly onto **`main`** or **`rabbitmqdlqttl`** with no dependency or code changes.
+* **`cmd/tui`** can be copied directly onto **`main`** or **`rabbitmqdlqttl`**, followed by `go mod tidy` (do not overwrite `rabbitmqdlqttl`'s `go.mod`/`go.sum`, as it pins Go `1.23.4`).
+* If merging **`tui`** via Git onto `main` or `rabbitmqdlqttl`, keep the target branch's `internal/storage/risk_store.go` and `risk_store_test.go` (since `tui` branched before `main`'s directional risk-check commit `a3f2aa1`).
+
 ## Prerequisites
 
 - Go (version matching `go.mod`)
